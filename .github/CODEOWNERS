@@ -1,0 +1,21 @@
+# Owner: Daniel (DevExp). See AGENTS.md for what must be merged by a person.
+# Later rules win, so the catch-all comes first.
+
+*                                         @danieljrc888
+
+# Paths a person must merge (CI, release train, deployment, migrations, pins).
+/.github/                                 @danieljrc888
+/support/ci/                              @danieljrc888
+/docs/BRANCHING.md                        @danieljrc888
+/docker/                                  @danieljrc888
+/docker-compose*.yml                      @danieljrc888
+/nginx/                                   @danieljrc888
+/traefik/                                 @danieljrc888
+/backend/database_handler/migration/      @danieljrc888
+/requirements*.txt                        @danieljrc888
+/backend/requirements.txt                 @danieljrc888
+/frontend/package.json                    @danieljrc888
+/frontend/package-lock.json               @danieljrc888
+/flake.nix                                @danieljrc888
+/flake.lock                               @danieljrc888
+/third_party/genvm/version                @danieljrc888
