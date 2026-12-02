@@ -149,3 +149,70 @@ async def test_update_validator_forwards_config_argument(monkeypatch):
         plugin="openai-compatible",
         plugin_config=plugin_config,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw_amount",
+    ["100000000000000000000", "1e+21", '"1000000000000000000000"', '"0x10"'],
+)
+async def test_sim_fund_account_binds_large_json_amounts(raw_amount):
+    """1,000 GEN in wei is 1e21, which JavaScript serializes as `1e+21`."""
+    import json
+
+    from fastapi import FastAPI
+    from starlette.requests import Request
+
+    from backend.protocol_rpc.dependencies import get_db_session
+    from backend.protocol_rpc.rpc_endpoint_manager import (
+        JSONRPCRequest,
+        RPCEndpointDefinition,
+        RPCEndpointManager,
+    )
+
+    received = {}
+
+    def fake_fund_account(session, account_address, amount):
+        received["amount"] = amount
+        return "0xhash"
+
+    app = FastAPI()
+    app.dependency_overrides[get_db_session] = lambda: "db-session"
+    message_handler = MagicMock()
+    manager = RPCEndpointManager(message_handler, dependency_overrides_provider=app)
+    manager.register(
+        RPCEndpointDefinition(name="sim_fundAccount", handler=rpc_methods.fund_account)
+    )
+
+    amount = json.loads(raw_amount)
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "headers": [],
+            "app": app,
+            "query_string": b"",
+            "path": "/api",
+            "root_path": "",
+            "scheme": "http",
+            "server": ("localhost", 4000),
+        }
+    )
+
+    original = endpoints.fund_account
+    endpoints.fund_account = fake_fund_account
+    try:
+        response = await manager.invoke(
+            JSONRPCRequest(
+                method="sim_fundAccount", params=["0x" + "1" * 40, amount], id=1
+            ),
+            request,
+        )
+    finally:
+        endpoints.fund_account = original
+
+    assert response.error is None, response.error
+    assert response.result == "0xhash"
+    assert endpoints._parse_fund_amount(
+        received["amount"]
+    ) == endpoints._parse_fund_amount(amount)

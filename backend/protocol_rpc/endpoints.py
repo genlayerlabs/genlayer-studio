@@ -63,7 +63,6 @@ from backend.database_handler.transactions_processor import (
     TransactionsProcessor,
 )
 
-
 logger = logging.getLogger(__name__)
 TRANSACTION_NOT_FOUND_MESSAGE = "Transaction not found"
 from backend.node.base import Node, get_simulator_chain_id
@@ -382,12 +381,56 @@ def clear_db_tables(session: Session, tables: list) -> None:
         session.execute(table.delete())
 
 
+def _parse_fund_amount(amount: int | float | str) -> int:
+    """Normalize a sim_fundAccount amount (in wei) to an exact int.
+
+    JSON numbers lose their integer form once they reach 1e21: JavaScript
+    serializes them in exponent notation ("1e+21"), which decodes to a float.
+    Accept integral floats, and decimal or 0x-prefixed strings so clients can
+    send large amounts without going through a JSON number at all.
+    """
+    invalid = JSONRPCError(
+        code=-32602,
+        message=(
+            "Invalid amount: expected a non-negative integer number of wei, "
+            "as a JSON integer, a decimal string, or a 0x-prefixed hex string"
+        ),
+        data={"amount": repr(amount)},
+    )
+    if isinstance(amount, bool):
+        raise invalid
+    if isinstance(amount, int):
+        parsed = amount
+    elif isinstance(amount, float):
+        # is_integer() is False for NaN and infinity.
+        if not amount.is_integer():
+            raise invalid
+        parsed = int(amount)
+    elif isinstance(amount, str):
+        text_amount = amount.strip()
+        try:
+            if text_amount.lower().startswith("0x"):
+                parsed = int(text_amount, 16)
+            elif text_amount.isascii() and text_amount.isdigit():
+                parsed = int(text_amount)
+            else:
+                raise invalid
+        except ValueError:
+            raise invalid from None
+    else:
+        raise invalid
+    if parsed < 0:
+        raise invalid
+    return parsed
+
+
 def fund_account(
     session: Session,
     account_address: str,
-    amount: int,
+    amount: int | float | str,
 ) -> str:
     """Fund an account within a request-scoped database session."""
+    amount = _parse_fund_amount(amount)
     accounts_manager = AccountsManager(session)
     transactions_processor = TransactionsProcessor(session)
 

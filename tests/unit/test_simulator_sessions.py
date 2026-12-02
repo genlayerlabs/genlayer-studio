@@ -460,3 +460,90 @@ def test_update_transaction_status_uses_request_session(monkeypatch):
         new_status=TransactionStatus.FINALIZED,
         update_current_status_changes=True,
     )
+
+
+@pytest.mark.parametrize(
+    ("amount", "expected"),
+    [
+        (25, 25),
+        (10**21, 10**21),
+        # JSON.stringify(1e21) in JavaScript is "1e+21", which decodes to a float.
+        (1e21, 10**21),
+        (5.0, 5),
+        ("1000000000000000000000", 10**21),
+        (" 42 ", 42),
+        ("0x3635c9adc5dea00000", 10**21),
+        ("0X10", 16),
+        (0, 0),
+    ],
+)
+def test_parse_fund_amount_accepts_exact_integers(amount, expected):
+    parsed = endpoints._parse_fund_amount(amount)
+
+    assert parsed == expected
+    assert type(parsed) is int
+
+
+@pytest.mark.parametrize(
+    "amount",
+    [
+        1.5,
+        float("nan"),
+        float("inf"),
+        -1,
+        -1.0,
+        "-5",
+        "1e21",
+        "1.0",
+        "",
+        "0x",
+        "0xzz",
+        "abc",
+        "٣",
+        True,
+        None,
+        [1],
+    ],
+)
+def test_parse_fund_amount_rejects_non_integer_amounts(amount):
+    with pytest.raises(endpoints.JSONRPCError) as exc:
+        endpoints._parse_fund_amount(amount)
+
+    assert exc.value.code == -32602
+
+
+def test_fund_account_normalizes_amount_before_crediting(monkeypatch):
+    session = object()
+    accounts_manager_instance = MagicMock()
+    accounts_manager_instance.is_valid_address.return_value = True
+    transactions_processor_instance = MagicMock()
+    transactions_processor_instance.get_transaction_count.return_value = 0
+
+    monkeypatch.setattr("secrets.token_hex", lambda n: "abc")
+    monkeypatch.setattr(
+        endpoints, "AccountsManager", lambda s: accounts_manager_instance
+    )
+    monkeypatch.setattr(
+        endpoints, "TransactionsProcessor", lambda s: transactions_processor_instance
+    )
+
+    address = "0x" + "4" * 40
+    endpoints.fund_account(session, address, 1e21)
+
+    transactions_processor_instance.insert_transaction.assert_called_once_with(
+        None, address, None, 10**21, 0, 0, False, 0, None, "0xabc"
+    )
+    accounts_manager_instance.credit_tx_value_once.assert_called_once_with(
+        "0xabc", address, 10**21
+    )
+
+
+def test_fund_account_rejects_bad_amount_before_touching_db(monkeypatch):
+    accounts_manager_factory = MagicMock()
+    monkeypatch.setattr(endpoints, "AccountsManager", accounts_manager_factory)
+    monkeypatch.setattr(endpoints, "TransactionsProcessor", MagicMock())
+
+    with pytest.raises(endpoints.JSONRPCError):
+        endpoints.fund_account(object(), "0x" + "5" * 40, 1.5)
+
+    accounts_manager_factory.assert_not_called()

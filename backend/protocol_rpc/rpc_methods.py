@@ -27,7 +27,6 @@ from backend.protocol_rpc.dependencies import (
 from backend.protocol_rpc.rpc_decorators import rpc
 from backend.protocol_rpc.rpc_endpoint_manager import LogPolicy
 
-
 # ---------------------------------------------------------------------------
 # Simulator endpoints
 # ---------------------------------------------------------------------------
@@ -49,7 +48,7 @@ def clear_db_tables(
 @rpc.method("sim_fundAccount")
 def fund_account(
     account_address: str,
-    amount: int,
+    amount: int | float | str,
     session: Session = Depends(get_db_session),
 ) -> str:
     return impl.fund_account(
