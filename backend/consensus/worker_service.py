@@ -222,24 +222,32 @@ def _install_shutdown_signal_handlers() -> None:
 
 async def _cancel_active_worker_tasks(
     active_worker: ConsensusWorker, timeout_seconds: float = 10.0
-) -> None:
+) -> bool:
     """Cancel work still running at the shutdown deadline.
 
-    Each task releases its own claim as it unwinds. Without this, a task keeps
-    writing to a transaction after its claim is released and another worker
-    may pick the same transaction up.
+    Each task releases its own claim as it unwinds. Returns True once every
+    task has stopped. A task that outlives the timeout can still write to its
+    transaction, so the caller must leave that claim in place: releasing it
+    would let another worker process the same transaction concurrently.
     """
-    tasks = [task for task in active_worker._active_tasks if not task.done()]
-    if not tasks:
-        return
-    for task in tasks:
-        task.cancel()
-    _, still_running = await asyncio.wait(tasks, timeout=timeout_seconds)
-    if still_running:
-        logger.warning(
-            f"{len(still_running)} worker tasks did not stop within "
-            f"{timeout_seconds}s of cancellation"
-        )
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        tasks = [task for task in active_worker._active_tasks if not task.done()]
+        if not tasks:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.error(
+                f"{len(tasks)} worker tasks did not stop within "
+                f"{timeout_seconds}s of cancellation; their claims stay in "
+                f"place until stale-claim recovery"
+            )
+            return False
+        # Cancel again on every pass: a cancellation delivered while a task
+        # is inside a handler that absorbs it would otherwise be lost.
+        for task in tasks:
+            task.cancel()
+        await asyncio.wait(tasks, timeout=min(1.0, remaining))
 
 
 @asynccontextmanager
@@ -474,10 +482,19 @@ async def lifespan(app: FastAPI):
                         f"{len(worker._active_tasks)} tasks to complete ({elapsed}s elapsed)..."
                     )
 
+            all_tasks_stopped = True
             if worker.current_transactions or worker._active_tasks:
-                await _cancel_active_worker_tasks(worker)
+                all_tasks_stopped = await _cancel_active_worker_tasks(worker)
 
-            if worker.current_transactions:
+            # Only claims whose task has stopped are safe to hand to another
+            # worker. If any task is still running we cannot tell which claim
+            # is its own, so none of the remaining ones are released.
+            if worker.current_transactions and not all_tasks_stopped:
+                logger.error(
+                    f"Leaving {len(worker.current_transactions)} claims in place: "
+                    f"a worker task is still running"
+                )
+            elif worker.current_transactions:
                 logger.warning(
                     f"Graceful shutdown timeout ({graceful_timeout}s) reached. "
                     f"{len(worker.current_transactions)} transactions will be released back to the queue."

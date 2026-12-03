@@ -8,10 +8,12 @@ until the stale-claim recovery timeout (30 minutes in production).
 
 import asyncio
 import os
+import queue
 import signal
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 from types import SimpleNamespace
 
@@ -110,32 +112,49 @@ def test_sigterm_runs_lifespan_shutdown_under_uvicorn(tmp_path):
         stderr=subprocess.STDOUT,
         text=True,
     )
-    try:
+    # Read the child's output on a thread: readline() has no timeout, so
+    # reading inline would hang past the deadline if startup stalls.
+    lines: "queue.Queue[str | None]" = queue.Queue()
+
+    def pump_output():
         assert process.stdout is not None
-        started = False
-        deadline = time.time() + 60
-        lines = []
-        while time.time() < deadline:
-            line = process.stdout.readline()
-            if not line:
-                break
-            lines.append(line)
-            if "STARTED" in line:
-                started = True
-                break
-        assert started, f"app did not start: {''.join(lines)}"
+        for line in process.stdout:
+            lines.put(line)
+        lines.put(None)
+
+    reader = threading.Thread(target=pump_output, daemon=True)
+    reader.start()
+
+    def output_until(marker: str, timeout: float) -> tuple[bool, str]:
+        seen = []
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                line = lines.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                return False, "".join(seen)
+            if line is None:
+                return False, "".join(seen)
+            seen.append(line)
+            if marker in line:
+                return True, "".join(seen)
+
+    try:
+        started, startup_output = output_until("STARTED", timeout=60)
+        assert started, f"app did not start: {startup_output}"
 
         process.send_signal(signal.SIGTERM)
+        cleaned_up, shutdown_output = output_until("CLEANUP flag=True", timeout=20)
+        assert cleaned_up, f"lifespan cleanup did not run: {shutdown_output}"
         try:
-            remaining, _ = process.communicate(timeout=20)
+            process.wait(timeout=20)
         except subprocess.TimeoutExpired:
             pytest.fail("worker service did not exit after SIGTERM")
     finally:
         if process.poll() is None:
             process.kill()
             process.wait()
-
-    assert "CLEANUP flag=True" in remaining
+        reader.join(timeout=5)
 
 
 @pytest.mark.asyncio
@@ -157,14 +176,17 @@ async def test_cancel_active_worker_tasks_lets_tasks_release_their_claims():
     await asyncio.sleep(0)
     fake_worker = SimpleNamespace(_active_tasks=tasks | {finished})
 
-    await worker_service._cancel_active_worker_tasks(fake_worker, timeout_seconds=5)
+    stopped = await worker_service._cancel_active_worker_tasks(
+        fake_worker, timeout_seconds=5
+    )
 
+    assert stopped is True
     assert sorted(released) == ["0xa", "0xb"]
     assert all(task.cancelled() for task in tasks)
 
 
 @pytest.mark.asyncio
-async def test_cancel_active_worker_tasks_returns_when_a_task_ignores_cancel():
+async def test_cancel_active_worker_tasks_reports_a_task_that_ignores_cancel():
     release = asyncio.Event()
 
     async def stubborn():
@@ -178,8 +200,36 @@ async def test_cancel_active_worker_tasks_returns_when_a_task_ignores_cancel():
     await asyncio.sleep(0)
     fake_worker = SimpleNamespace(_active_tasks={task})
 
-    await worker_service._cancel_active_worker_tasks(fake_worker, timeout_seconds=0.1)
+    stopped = await worker_service._cancel_active_worker_tasks(
+        fake_worker, timeout_seconds=0.1
+    )
 
+    # The caller must keep this task's claim: it can still write.
+    assert stopped is False
     assert not task.done()
     release.set()
     await task
+
+
+@pytest.mark.asyncio
+async def test_cancel_active_worker_tasks_retries_an_absorbed_cancellation():
+    absorbed = []
+
+    async def absorbs_first_cancel():
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            absorbed.append("first")
+        await asyncio.sleep(3600)
+
+    task = asyncio.create_task(absorbs_first_cancel())
+    await asyncio.sleep(0)
+    fake_worker = SimpleNamespace(_active_tasks={task})
+
+    stopped = await worker_service._cancel_active_worker_tasks(
+        fake_worker, timeout_seconds=5
+    )
+
+    assert stopped is True
+    assert absorbed == ["first"]
+    assert task.cancelled()
