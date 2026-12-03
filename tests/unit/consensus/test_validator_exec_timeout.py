@@ -337,3 +337,96 @@ async def test_no_quorum_replaces_timeout_slots_only(monkeypatch):
         "validator-3",
         "validator-4",
     ]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_transaction_stops_its_validators(monkeypatch):
+    """A cancelled transaction must not leave validators writing to it."""
+    monkeypatch.setenv("CONSENSUS_VALIDATOR_EXEC_TIMEOUT_SECONDS", "30")
+    started = asyncio.Event()
+    cancelled: list[str] = []
+    finished: list[str] = []
+
+    async def exec_long(_transaction, address: str):
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            cancelled.append(address)
+            raise
+        finished.append(address)
+        return _make_receipt(address, Vote.AGREE)
+
+    def node_factory(validator, *_args):
+        return SimpleNamespace(
+            exec_transaction=lambda transaction, address=validator[
+                "address"
+            ]: exec_long(transaction, address)
+        )
+
+    validators = ["validator-1", "validator-2", "validator-3"]
+    context = _make_context(validators=validators, node_factory=node_factory)
+
+    handle_task = asyncio.create_task(CommittingState().handle(context))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await asyncio.sleep(0.05)
+    before = {task for task in asyncio.all_tasks() if not task.done()}
+
+    handle_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await handle_task
+
+    assert sorted(cancelled) == validators
+    assert finished == []
+    current = asyncio.current_task()
+    leftover = [task for task in before if not task.done() and task is not current]
+    assert leftover == []
+    writes_after_cancel = context.transactions_processor.add_state_timestamp.call_count
+    await asyncio.sleep(0.05)
+    assert (
+        context.transactions_processor.add_state_timestamp.call_count
+        == writes_after_cancel
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_straggler_cleanup_is_not_swallowed(monkeypatch):
+    """Cancelling while quorum stragglers unwind must still stop the transaction."""
+    monkeypatch.setenv("CONSENSUS_VALIDATOR_EXEC_TIMEOUT_SECONDS", "30")
+    unwinding = asyncio.Event()
+
+    async def exec_fast(_transaction, address: str):
+        return _make_receipt(address, Vote.AGREE)
+
+    async def exec_slow_to_unwind(_transaction):
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            unwinding.set()
+            # Keep the caller inside the straggler cleanup for a while.
+            await asyncio.sleep(0.3)
+            raise
+        return _make_receipt("slow", Vote.DISAGREE)
+
+    def node_factory(validator, *_args):
+        if validator["address"] in {"validator-4", "validator-5"}:
+            return SimpleNamespace(exec_transaction=exec_slow_to_unwind)
+        return SimpleNamespace(
+            exec_transaction=lambda transaction, address=validator[
+                "address"
+            ]: exec_fast(transaction, address)
+        )
+
+    context = _make_context(
+        validators=[f"validator-{n}" for n in range(1, 6)],
+        node_factory=node_factory,
+    )
+
+    handle_task = asyncio.create_task(CommittingState().handle(context))
+    await asyncio.wait_for(unwinding.wait(), timeout=2)
+    handle_task.cancel()
+
+    # Before the fix the cleanup absorbed the cancellation and handle() went on
+    # to return the next state.
+    with pytest.raises(asyncio.CancelledError):
+        await handle_task
