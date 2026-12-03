@@ -598,3 +598,103 @@ async def test_transaction_does_not_finish_before_slow_leader_stops(monkeypatch)
     with pytest.raises(asyncio.CancelledError):
         await handle_task
     assert stopped == ["leader"]
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_validator_timeout_cleanup_is_not_swallowed(
+    monkeypatch,
+):
+    """Cancelling while a timed-out validator is being stopped must propagate."""
+    monkeypatch.setenv("CONSENSUS_VALIDATOR_EXEC_TIMEOUT_SECONDS", "0.05")
+    stopped: list[str] = []
+    cleaning_up = asyncio.Event()
+
+    def node_factory(validator, *_args):
+        async def exec_and_signal(transaction, address=validator["address"]):
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                # The slot timed out and the cleanup just cancelled us.
+                cleaning_up.set()
+                deadline = asyncio.get_running_loop().time() + 0.3
+                while asyncio.get_running_loop().time() < deadline:
+                    try:
+                        await asyncio.sleep(0.01)
+                    except asyncio.CancelledError:
+                        pass
+                stopped.append(address)
+                raise
+
+        return SimpleNamespace(exec_transaction=exec_and_signal)
+
+    context = _make_context(validators=["validator-1"], node_factory=node_factory)
+
+    handle_task = asyncio.create_task(CommittingState().handle(context))
+    await asyncio.wait_for(cleaning_up.wait(), timeout=2)
+    handle_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await handle_task
+    assert stopped == ["validator-1"]
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_leader_timeout_cleanup_is_not_swallowed(
+    monkeypatch,
+):
+    from backend.consensus.base import ProposingState
+
+    monkeypatch.setenv("CONSENSUS_LEADER_EXEC_TIMEOUT_SECONDS", "0.05")
+    stopped: list[str] = []
+    cleaning_up = asyncio.Event()
+
+    def node_factory(_validator, *_args):
+        async def exec_transaction(_transaction):
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cleaning_up.set()
+                deadline = asyncio.get_running_loop().time() + 0.3
+                while asyncio.get_running_loop().time() < deadline:
+                    try:
+                        await asyncio.sleep(0.01)
+                    except asyncio.CancelledError:
+                        pass
+                stopped.append("leader")
+                raise
+
+        return SimpleNamespace(exec_transaction=exec_transaction)
+
+    context = _make_context(validators=["validator-1"], node_factory=node_factory)
+    context.transaction.execution_mode = "NORMAL"
+    context.involved_validators = [{"address": "leader"}, {"address": "validator-1"}]
+
+    handle_task = asyncio.create_task(ProposingState().handle(context))
+    await asyncio.wait_for(cleaning_up.wait(), timeout=2)
+    handle_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await handle_task
+    assert stopped == ["leader"]
+
+
+@pytest.mark.asyncio
+async def test_slot_timeout_waits_for_the_overrun_execution_to_stop(monkeypatch):
+    """A timed-out validator is stopped before the transaction moves on."""
+    monkeypatch.setenv("CONSENSUS_VALIDATOR_EXEC_TIMEOUT_SECONDS", "0.05")
+    stopped: list[str] = []
+    slow = _slow_to_stop(stopped, 0.3)
+
+    def node_factory(validator, *_args):
+        return SimpleNamespace(
+            exec_transaction=lambda transaction, address=validator["address"]: slow(
+                transaction, address
+            )
+        )
+
+    context = _make_context(validators=["validator-1"], node_factory=node_factory)
+
+    await CommittingState().handle(context)
+
+    assert stopped == ["validator-1"]
+    assert context.validation_results[0].vote == Vote.TIMEOUT
