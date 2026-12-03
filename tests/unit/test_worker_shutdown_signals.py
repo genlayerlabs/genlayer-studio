@@ -66,7 +66,9 @@ def test_signal_handler_tolerates_non_callable_previous_handler(
 def test_sigterm_runs_lifespan_shutdown_under_uvicorn(tmp_path):
     """Regression: the server must exit on SIGTERM and run lifespan cleanup."""
     app_file = tmp_path / "sigterm_app.py"
-    app_file.write_text(textwrap.dedent("""
+    app_file.write_text(
+        textwrap.dedent(
+            """
             from contextlib import asynccontextmanager
 
             from fastapi import FastAPI
@@ -85,7 +87,9 @@ def test_sigterm_runs_lifespan_shutdown_under_uvicorn(tmp_path):
 
 
             app = FastAPI(lifespan=lifespan)
-            """))
+            """
+        )
+    )
     repo_root = os.path.dirname(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     )
