@@ -2,6 +2,8 @@
 
 ACTIVATED_TRANSACTION_TIMEOUT = 900
 MAX_IDLE_REPLACEMENTS = 5
+# How long a cancelled transaction waits for its validator tasks to unwind.
+_VALIDATOR_CANCEL_GRACE_SECONDS = 2.0
 DEFAULT_EXEC_TIMEOUT_SECONDS = 600
 DEFAULT_LEADER_EXEC_TIMEOUT_SECONDS = DEFAULT_EXEC_TIMEOUT_SECONDS
 DEFAULT_VALIDATOR_EXEC_TIMEOUT_SECONDS = DEFAULT_EXEC_TIMEOUT_SECONDS
@@ -3420,11 +3422,19 @@ class CommittingState(TransactionState):
                     exec_task = asyncio.create_task(
                         node.exec_transaction(context.transaction)
                     )
-                    done, _ = await asyncio.wait(
-                        {exec_task},
-                        timeout=remaining,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
+                    try:
+                        done, _ = await asyncio.wait(
+                            {exec_task},
+                            timeout=remaining,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    except asyncio.CancelledError:
+                        # asyncio.wait() leaves exec_task running; stop it with us.
+                        exec_task.cancel()
+                        await asyncio.wait(
+                            {exec_task}, timeout=_VALIDATOR_CANCEL_GRACE_SECONDS
+                        )
+                        raise
                     if exec_task in done:
                         try:
                             result = await exec_task
@@ -3514,13 +3524,14 @@ class CommittingState(TransactionState):
         async def _cancel_pending_validator_tasks(
             pending: Iterable[asyncio.Task],
         ) -> None:
+            pending = list(pending)
             for task in pending:
                 task.cancel()
-            for task in pending:
-                try:
-                    await task
-                except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
-                    pass
+            # gather() absorbs each straggler's own outcome, but still raises
+            # CancelledError if the caller itself is cancelled while waiting.
+            # Catching CancelledError around a bare `await task` would swallow
+            # that cancellation and let the transaction keep running.
+            await asyncio.gather(*pending, return_exceptions=True)
 
         async def _run_validator_wave(
             results: list[Receipt | None],
@@ -3538,9 +3549,18 @@ class CommittingState(TransactionState):
             }
             pending = set(tasks_by_task)
             while pending:
-                done, pending = await asyncio.wait(
-                    pending, return_when=asyncio.FIRST_COMPLETED
-                )
+                try:
+                    done, pending = await asyncio.wait(
+                        pending, return_when=asyncio.FIRST_COMPLETED
+                    )
+                except asyncio.CancelledError:
+                    # asyncio.wait() does not cancel what it waits on. Stop the
+                    # validators with their transaction so none keeps writing
+                    # to it after the worker gives up its claim.
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.wait(pending, timeout=_VALIDATOR_CANCEL_GRACE_SECONDS)
+                    raise
                 for task in done:
                     index = tasks_by_task[task]
                     results[index] = task.result()
