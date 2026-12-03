@@ -1,5 +1,5 @@
-# v0.3.0
-# { "Depends": "py-genlayer:9b8kjyda2ycxyq4ea6g4yfpnydxhd52gqba5rb8dw7krkh5mn9p0" }
+# v0.4.0
+# { "Depends": "py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0" }
 
 import genlayer as gl
 from genlayer.types import *
@@ -29,7 +29,7 @@ class PayableEscrow(gl.contract.Contract):
         if amount == 0:
             raise gl.vm.UserError("nothing to withdraw")
         self.deposited = 0
-        gl.contract.get_at(Address(to)).emit_transfer(value=amount)
+        gl.chain.Account(Address(to)).emit_transfer(amount)
 
     @gl.public.view
     def get_deposited(self) -> u256:

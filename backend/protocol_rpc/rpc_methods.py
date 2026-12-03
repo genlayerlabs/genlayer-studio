@@ -16,6 +16,7 @@ from backend.protocol_rpc.dependencies import (
     get_llm_provider_registry,
     get_message_handler,
     get_rate_limiter,
+    get_api_key_id,
     get_snapshot_manager,
     get_sqlalchemy_db,
     get_transactions_parser,
@@ -26,7 +27,6 @@ from backend.protocol_rpc.dependencies import (
 )
 from backend.protocol_rpc.rpc_decorators import rpc
 from backend.protocol_rpc.rpc_endpoint_manager import LogPolicy
-
 
 # ---------------------------------------------------------------------------
 # Simulator endpoints
@@ -49,7 +49,7 @@ def clear_db_tables(
 @rpc.method("sim_fundAccount")
 def fund_account(
     account_address: str,
-    amount: int,
+    amount: int | str,
     session: Session = Depends(get_db_session),
 ) -> str:
     return impl.fund_account(
@@ -122,6 +122,19 @@ async def create_validator(
         config=config,
         plugin=plugin,
         plugin_config=plugin_config,
+    )
+
+
+@rpc.method("sim_replaceValidators")
+async def replace_validators(
+    validator_configs: list[dict],
+    session: Session = Depends(get_db_session),
+    validators_manager=Depends(get_validators_manager),
+) -> list[dict]:
+    return await impl.replace_validators(
+        session=session,
+        validators_manager=validators_manager,
+        validator_configs=validator_configs,
     )
 
 
@@ -206,15 +219,16 @@ async def delete_all_validators(
     return await impl.delete_all_validators(validators_manager=validators_manager)
 
 
+# The registry's shared long-lived session belongs to the loop: keep these async.
 @rpc.method("sim_getAllValidators")
-def get_all_validators(
+async def get_all_validators(
     validators_registry=Depends(get_validators_registry),
 ) -> list:
     return impl.get_all_validators(validators_registry=validators_registry)
 
 
 @rpc.method("sim_getValidator")
-def get_validator(
+async def get_validator(
     validator_address: str,
     validators_registry=Depends(get_validators_registry),
 ) -> dict:
@@ -225,7 +239,7 @@ def get_validator(
 
 
 @rpc.method("sim_countValidators")
-def count_validators(
+async def count_validators(
     validators_registry=Depends(get_validators_registry),
 ) -> int:
     return impl.count_validators(validators_registry=validators_registry)
@@ -296,6 +310,37 @@ def get_finality_window_time(
 @rpc.method("sim_getFeeConfig", log_policy=LogPolicy.debug())
 def get_fee_config() -> dict:
     return impl.get_studio_fee_config()
+
+
+@rpc.method("sim_calculateRoundFees", log_policy=LogPolicy.debug())
+def sim_calculate_round_fees(
+    fees_distribution: dict,
+    num_of_validators: int = 5,
+    round: int = 0,
+) -> str:
+    return impl.sim_calculate_round_fees(
+        fees_distribution,
+        num_of_validators,
+        round,
+    )
+
+
+@rpc.method("sim_minMessagePrimaryFees", log_policy=LogPolicy.debug())
+def sim_min_message_primary_fees(fee_params: str) -> str:
+    return impl.sim_min_message_primary_fees(fee_params)
+
+
+@rpc.method("sim_estimateProposeReceiptGas", log_policy=LogPolicy.debug())
+def sim_estimate_propose_receipt_gas(eq_outputs_length: int = 0) -> dict[str, str]:
+    return impl.sim_estimate_propose_receipt_gas(eq_outputs_length)
+
+
+@rpc.method("sim_estimateMessageRevealGas", log_policy=LogPolicy.debug())
+def sim_estimate_message_reveal_gas(
+    message_bytes: int,
+    message_count: int,
+) -> dict[str, str]:
+    return impl.sim_estimate_message_reveal_gas(message_bytes, message_count)
 
 
 @rpc.method("sim_getConsensusContract", log_policy=LogPolicy.debug())
@@ -498,9 +543,9 @@ def get_studio_transaction_by_hash(
 
 @rpc.method("gen_getTransactionStatus", log_policy=LogPolicy.debug())
 def get_transaction_status(
-    transaction_hash: str,
+    transaction_hash: str | dict,
     transactions_processor: TransactionsProcessor = Depends(get_transactions_processor),
-) -> str:
+) -> str | dict:
     return impl.get_transaction_status(
         transactions_processor=transactions_processor,
         transaction_hash=transaction_hash,
@@ -515,6 +560,28 @@ def get_transaction_status_details(
     return impl.get_transaction_status_details(
         transactions_processor=transactions_processor,
         transaction_hash=transaction_hash,
+    )
+
+
+@rpc.method("gen_getTransactionLifecycle", log_policy=LogPolicy.debug())
+def get_transaction_lifecycle(
+    params: dict,
+    transactions_processor: TransactionsProcessor = Depends(get_transactions_processor),
+) -> dict:
+    return impl.get_transaction_lifecycle(
+        transactions_processor=transactions_processor,
+        params=params,
+    )
+
+
+@rpc.method("gen_estimateLatestAppealCharge", log_policy=LogPolicy.debug())
+def estimate_latest_appeal_charge(
+    params: dict,
+    transactions_processor: TransactionsProcessor = Depends(get_transactions_processor),
+) -> dict:
+    return impl.estimate_latest_appeal_charge(
+        transactions_processor=transactions_processor,
+        params=params,
     )
 
 
@@ -551,6 +618,7 @@ def eth_send_raw_transaction(
     transactions_parser=Depends(get_transactions_parser),
     consensus_service=Depends(get_consensus_service),
     sim_config: dict | None = None,
+    api_key_id: int | None = Depends(get_api_key_id),
 ) -> str:
     return impl.send_raw_transaction(
         session=session,
@@ -559,6 +627,7 @@ def eth_send_raw_transaction(
         consensus_service=consensus_service,
         signed_rollup_transaction=signed_rollup_transaction,
         sim_config=sim_config,
+        api_key_id=api_key_id,
     )
 
 
@@ -709,7 +778,7 @@ def dev_get_pool_status(
 # ---------------------------------------------------------------------------
 
 
-@rpc.method("admin_createTier")
+@rpc.method("admin_createTier", log_policy=LogPolicy.sensitive())
 def rpc_admin_create_tier(
     name: str,
     rate_limit_minute: int,
@@ -728,7 +797,7 @@ def rpc_admin_create_tier(
     )
 
 
-@rpc.method("admin_listTiers")
+@rpc.method("admin_listTiers", log_policy=LogPolicy.sensitive())
 def rpc_admin_list_tiers(
     admin_key: str = None,
     session: Session = Depends(get_db_session),
@@ -736,7 +805,7 @@ def rpc_admin_list_tiers(
     return impl.admin_list_tiers(session=session, admin_key=admin_key)
 
 
-@rpc.method("admin_createApiKey")
+@rpc.method("admin_createApiKey", log_policy=LogPolicy.sensitive())
 def rpc_admin_create_api_key(
     tier_name: str,
     description: str = None,
@@ -751,7 +820,7 @@ def rpc_admin_create_api_key(
     )
 
 
-@rpc.method("admin_deactivateApiKey")
+@rpc.method("admin_deactivateApiKey", log_policy=LogPolicy.sensitive())
 async def rpc_admin_deactivate_api_key(
     key_prefix: str,
     admin_key: str = None,
@@ -762,5 +831,47 @@ async def rpc_admin_deactivate_api_key(
         session=session,
         key_prefix=key_prefix,
         rate_limiter=rate_limiter,
+        admin_key=admin_key,
+    )
+
+
+@rpc.method("admin_getApiKeyUsage", log_policy=LogPolicy.sensitive())
+def rpc_admin_get_api_key_usage(
+    key_prefix: str = None,
+    api_key_id: int = None,
+    from_timestamp: str | int | None = None,
+    to_timestamp: str | int | None = None,
+    admin_key: str = None,
+    session: Session = Depends(get_db_session),
+) -> dict:
+    return impl.admin_get_api_key_usage(
+        session=session,
+        key_prefix=key_prefix,
+        api_key_id=api_key_id,
+        from_timestamp=from_timestamp,
+        to_timestamp=to_timestamp,
+        admin_key=admin_key,
+    )
+
+
+@rpc.method("admin_getApiKeyTransactions", log_policy=LogPolicy.sensitive())
+def rpc_admin_get_api_key_transactions(
+    key_prefix: str = None,
+    api_key_id: int = None,
+    from_timestamp: str | int | None = None,
+    to_timestamp: str | int | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    admin_key: str = None,
+    session: Session = Depends(get_db_session),
+) -> dict:
+    return impl.admin_get_api_key_transactions(
+        session=session,
+        key_prefix=key_prefix,
+        api_key_id=api_key_id,
+        from_timestamp=from_timestamp,
+        to_timestamp=to_timestamp,
+        limit=limit,
+        offset=offset,
         admin_key=admin_key,
     )

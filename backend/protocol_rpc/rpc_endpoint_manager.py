@@ -12,6 +12,8 @@ from fastapi import params
 from fastapi.dependencies.utils import get_dependant, solve_dependencies
 from fastapi.requests import Request
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy.exc import SQLAlchemyError
+from starlette.concurrency import run_in_threadpool
 
 from backend.protocol_rpc.exceptions import (
     InternalError,
@@ -27,6 +29,39 @@ from backend.protocol_rpc.message_handler.method_utils import (
     extract_account_address_from_rpc,
     extract_transaction_hash_from_rpc,
 )
+
+# Params and result fields that carry credentials. RPC log events are published
+# to websocket channels that any client can subscribe to, so these never leave
+# the server.
+SECRET_FIELDS = frozenset({"admin_key", "api_key"})
+REDACTED = "[REDACTED]"
+
+
+def _redact_params_for_log(
+    params: Any, user_parameters: List[inspect.Parameter]
+) -> Any:
+    """Mask secret params, whether passed by name or by position."""
+    if isinstance(params, dict):
+        return {
+            key: REDACTED if key in SECRET_FIELDS else value
+            for key, value in params.items()
+        }
+    if isinstance(params, list):
+        names = [parameter.name for parameter in user_parameters]
+        return [
+            REDACTED if index < len(names) and names[index] in SECRET_FIELDS else value
+            for index, value in enumerate(params)
+        ]
+    return params
+
+
+def _redact_result_for_log(result: Any) -> Any:
+    if isinstance(result, dict):
+        return {
+            key: REDACTED if key in SECRET_FIELDS else value
+            for key, value in result.items()
+        }
+    return result
 
 
 def _truncate_params_for_log(params: Any) -> Any:
@@ -75,6 +110,11 @@ class LogPolicy:
     def debug(cls) -> "LogPolicy":
         """Create a policy that logs at DEBUG level (for high-frequency/polling methods)."""
         return cls(log_level=EventType.DEBUG)
+
+    @classmethod
+    def sensitive(cls) -> "LogPolicy":
+        """Create a policy that never logs params or results (they carry secrets)."""
+        return cls(log_request=False, log_success=False)
 
 
 @dataclass(slots=True)
@@ -171,6 +211,10 @@ class RPCEndpointManager:
             if client_session_id
             else self._logger
         )
+        # Redact before truncating: truncation turns params into a string.
+        log_params = _truncate_params_for_log(
+            _redact_params_for_log(request.params, registered.user_parameters)
+        )
 
         try:
             if should_log and definition.log_policy.log_request:
@@ -182,7 +226,7 @@ class RPCEndpointManager:
                         message=f"RPC method called: {request.method}",
                         data={
                             "method": request.method,
-                            "params": _truncate_params_for_log(request.params),
+                            "params": log_params,
                         },
                         account_address=account_address,
                         client_session_id=client_session_id,
@@ -209,8 +253,10 @@ class RPCEndpointManager:
                             message=f"RPC method completed: {request.method}",
                             data={
                                 "method": request.method,
-                                "params": _truncate_params_for_log(request.params),
-                                "result": _truncate_result_for_log(result),
+                                "params": log_params,
+                                "result": _truncate_result_for_log(
+                                    _redact_result_for_log(result)
+                                ),
                             },
                             account_address=account_address,
                             client_session_id=client_session_id,
@@ -263,7 +309,14 @@ class RPCEndpointManager:
                             transaction_hash=transaction_hash,
                         )
                     )
-                internal = InternalError(message=str(exc))
+                # Database error text exposes SQL and schema; keep it in server logs only.
+                internal = InternalError(
+                    message=(
+                        "Internal database error"
+                        if isinstance(exc, SQLAlchemyError)
+                        else str(exc)
+                    )
+                )
                 return JSONRPCResponse(
                     jsonrpc="2.0", error=internal.to_dict(), id=request.id
                 )
@@ -289,7 +342,13 @@ class RPCEndpointManager:
                     message=f"Argument binding failed for {request.method}: {exc}",
                     data={
                         "method": request.method,
-                        "params": request.params,
+                        "params": (
+                            _redact_params_for_log(
+                                request.params, registered.user_parameters
+                            )
+                            if registered.definition.log_policy.log_request
+                            else None
+                        ),
                     },
                     account_address=extract_account_address_from_rpc(
                         request.method, request.params
@@ -305,7 +364,7 @@ class RPCEndpointManager:
             call_kwargs = bound_arguments
             if "msg_handler" in call_kwargs:
                 call_kwargs["msg_handler"] = session_logger
-            result = registered.dependant.call(**call_kwargs)
+            result = await self._invoke_handler(registered.dependant.call, call_kwargs)
             if inspect.isawaitable(result):
                 result = await result
             return result
@@ -366,10 +425,17 @@ class RPCEndpointManager:
             if "msg_handler" in call_kwargs:
                 call_kwargs["msg_handler"] = session_logger
 
-            result = registered.dependant.call(**call_kwargs)
+            result = await self._invoke_handler(registered.dependant.call, call_kwargs)
             if inspect.isawaitable(result):
                 result = await result
             return result
+
+    @staticmethod
+    async def _invoke_handler(handler: Any, kwargs: Dict[str, Any]) -> Any:
+        # A sync pool checkout on the loop blocks the cleanup that returns connections.
+        if inspect.iscoroutinefunction(handler):
+            return await handler(**kwargs)
+        return await run_in_threadpool(handler, **kwargs)
 
     def _bind_rpc_arguments(
         self,

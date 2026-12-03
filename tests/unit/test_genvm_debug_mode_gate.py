@@ -42,7 +42,7 @@ def test_debug_mode_enabled_when_true(monkeypatch, base_module):
 
 def test_debug_mode_disabled_when_false(monkeypatch, base_module):
     """Prd setting: GENVM_DEBUG_MODE=false → 'safe' so the executor rejects
-    `py-genlayer:9b8kjyda2ycxyq4ea6g4yfpnydxhd52gqba5rb8dw7krkh5mn9p0` / `:test` runner aliases.
+    `py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0` / `:test` runner aliases.
     """
     for value in ("false", "FALSE", "0", "no", "off", "anything-else"):
         monkeypatch.setenv("GENVM_DEBUG_MODE", value)

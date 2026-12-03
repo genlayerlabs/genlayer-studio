@@ -1,5 +1,5 @@
-# v0.3.0
-# { "Depends": "py-genlayer:9b8kjyda2ycxyq4ea6g4yfpnydxhd52gqba5rb8dw7krkh5mn9p0" }
+# v0.4.0
+# { "Depends": "py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0" }
 
 import json
 
@@ -36,11 +36,11 @@ enough balance. If any transaction is invalid, it shouldn't be processed.
 Update the balances based on the valid transactions only.
 Given the current balance in JSON format and the transaction provided,
 please provide the result of your calculation with the following format:
-{{
+{
 "transaction_success": bool,          // Whether the transaction was successful
 "transaction_error": str,             // Empty if transaction is successful
 "updated_balances": object<str, int>  // Updated balances after the transaction
-}}
+}
 
 It is mandatory that you respond only using the JSON format above,
 nothing else. Don't include any other words or characters,

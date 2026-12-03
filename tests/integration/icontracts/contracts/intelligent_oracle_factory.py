@@ -1,5 +1,5 @@
-# v0.3.0
-# { "Depends": "py-genlayer:9b8kjyda2ycxyq4ea6g4yfpnydxhd52gqba5rb8dw7krkh5mn9p0" }
+# v0.4.0
+# { "Depends": "py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0" }
 
 import genlayer as gl
 
@@ -37,7 +37,7 @@ class Registry(gl.contract.Contract):
                 resolution_urls,
                 earliest_resolution_date,
             ],
-            salt_nonce=registered_contracts + 1,
+            salted=gl.contract.Salted(registered_contracts + 1),
         )
         print("contract_address", contract_address)
         print("contract_address type", type(contract_address))
