@@ -128,17 +128,22 @@ from backend.node.genvm.error_codes import GenVMInternalError, GenVMErrorCode
 from backend.node.base import Manager as GenVMManager
 
 
-async def _cancel_and_wait(tasks: Iterable[asyncio.Task]) -> None:
+async def _cancel_and_wait(tasks: Iterable[asyncio.Task]) -> bool:
     """Cancel child tasks and return only once every one of them has stopped.
 
-    A transaction task that is being cancelled must not finish while a child
-    it spawned can still run: the worker releases the transaction's claim when
-    the task ends, and a surviving child would keep writing to a transaction
-    another worker may already own. There is deliberately no timeout, and a
-    repeated cancellation of the caller does not cut the wait short. Bounding
-    how long shutdown waits is the caller's job: a task that is still running
-    is the signal that its claim must be kept.
+    A transaction task must not finish while a child it spawned can still run:
+    the worker releases the transaction's claim when the task ends, and a
+    surviving child would keep writing to a transaction another worker may
+    already own. There is deliberately no timeout, and a cancellation of the
+    caller does not cut the wait short. Bounding how long shutdown waits is
+    the caller's job: a task that is still running is the signal that its
+    claim must be kept.
+
+    Returns True if the caller was cancelled while waiting. A caller that is
+    not already unwinding from a cancellation must then raise CancelledError
+    itself, or that cancellation is lost.
     """
+    caller_cancelled = False
     remaining = [task for task in tasks if not task.done()]
     while remaining:
         for task in remaining:
@@ -146,10 +151,23 @@ async def _cancel_and_wait(tasks: Iterable[asyncio.Task]) -> None:
         try:
             await asyncio.wait(remaining)
         except asyncio.CancelledError:
-            # Cancelled again while waiting. The caller is already unwinding
-            # and re-raises; keep waiting for the children.
-            pass
+            caller_cancelled = True
         remaining = [task for task in remaining if not task.done()]
+    return caller_cancelled
+
+
+async def _stop_overrun_execution(task: asyncio.Task) -> None:
+    """Stop an execution that overran its slot, then let the caller move on.
+
+    Waits until the execution has actually stopped, as the previous
+    `wait_for(task, 0.1)` did in practice (on timeout it cancels the task and
+    awaits it). Whatever the task itself raises is ignored. What changes is
+    the caller's own cancellation: it used to be absorbed here, letting a
+    transaction cancelled at shutdown carry on to write timestamps and later
+    state. Now it propagates once the execution has stopped.
+    """
+    if await _cancel_and_wait([task]):
+        raise asyncio.CancelledError
 
 
 def _validators_in_frozen_selection_pool(
@@ -3167,11 +3185,7 @@ class ProposingState(TransactionState):
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if exec_task not in done:
-                    exec_task.cancel()
-                    try:
-                        await asyncio.wait_for(exec_task, timeout=0.1)
-                    except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
-                        pass
+                    await _stop_overrun_execution(exec_task)
                     context.consensus_data.leader_receipt = [
                         _build_leader_timeout_receipt(context.leader)
                     ]
@@ -3472,15 +3486,7 @@ class CommittingState(TransactionState):
                             )
                             result = _build_internal_error_receipt(current, e)
                     else:
-                        exec_task.cancel()
-                        try:
-                            await asyncio.wait_for(exec_task, timeout=0.1)
-                        except (
-                            asyncio.CancelledError,
-                            asyncio.TimeoutError,
-                            Exception,
-                        ):
-                            pass
+                        await _stop_overrun_execution(exec_task)
                         context.transactions_processor.add_state_timestamp(
                             context.transaction.hash,
                             f"COMMITTING.VALIDATOR_{index}_TIMEOUT"
