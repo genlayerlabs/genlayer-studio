@@ -129,8 +129,13 @@ def test_sigterm_runs_lifespan_shutdown_under_uvicorn(tmp_path):
         seen = []
         deadline = time.monotonic() + timeout
         while True:
+            # Checked before every read: a child that keeps printing would
+            # otherwise keep the queue non-empty and outrun the deadline.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False, "".join(seen)
             try:
-                line = lines.get(timeout=max(0.0, deadline - time.monotonic()))
+                line = lines.get(timeout=remaining)
             except queue.Empty:
                 return False, "".join(seen)
             if line is None:
