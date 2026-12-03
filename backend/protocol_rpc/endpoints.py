@@ -445,6 +445,13 @@ def fund_account(
         None, account_address, None, amount, 0, nonce, False, 0, None, transaction_hash
     )
     accounts_manager.credit_tx_value_once(transaction_hash, account_address, amount)
+    # Commit before returning. This handler runs on the event loop, and the
+    # request-scoped session otherwise commits only at dependency teardown,
+    # after the loop has had a chance to start another request. A second
+    # concurrent funding of the same account would then block the loop on the
+    # row lock this one still holds, and the teardown that releases it could
+    # never run.
+    session.commit()
     return transaction_hash
 
 

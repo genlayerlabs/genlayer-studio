@@ -10,7 +10,7 @@ from backend.database_handler.models import TransactionStatus
 
 
 def test_fund_account_uses_request_scoped_session(monkeypatch):
-    session = object()
+    session = MagicMock()
     accounts_manager_instance = MagicMock()
     accounts_manager_instance.is_valid_address.return_value = True
 
@@ -82,8 +82,8 @@ def test_fund_account_instantiates_managers_per_session(monkeypatch):
     monkeypatch.setattr(endpoints, "AccountsManager", fake_accounts_manager)
     monkeypatch.setattr(endpoints, "TransactionsProcessor", fake_transactions_processor)
 
-    session_one = object()
-    session_two = object()
+    session_one = MagicMock()
+    session_two = MagicMock()
 
     endpoints.fund_account(session_one, "0x" + "3" * 40, 5)
     endpoints.fund_account(session_two, "0x" + "4" * 40, 7)
@@ -513,7 +513,7 @@ def test_parse_fund_amount_rejects_non_integer_amounts(amount):
 
 
 def test_fund_account_normalizes_amount_before_crediting(monkeypatch):
-    session = object()
+    session = MagicMock()
     accounts_manager_instance = MagicMock()
     accounts_manager_instance.is_valid_address.return_value = True
     transactions_processor_instance = MagicMock()
@@ -547,3 +547,48 @@ def test_fund_account_rejects_bad_amount_before_touching_db(monkeypatch):
         endpoints.fund_account(object(), "0x" + "5" * 40, 1.5)
 
     accounts_manager_factory.assert_not_called()
+
+
+def test_fund_account_commits_before_returning(monkeypatch):
+    """The row lock taken while crediting must not outlive the handler.
+
+    The handler runs on the event loop and the request session otherwise
+    commits at dependency teardown, so a second concurrent funding of the same
+    account would block the loop on a lock that could never be released.
+    """
+    calls = []
+    session = MagicMock()
+    session.commit.side_effect = lambda: calls.append("commit")
+    accounts_manager_instance = MagicMock()
+    accounts_manager_instance.is_valid_address.return_value = True
+    accounts_manager_instance.credit_tx_value_once.side_effect = (
+        lambda *args: calls.append("credit")
+    )
+    transactions_processor_instance = MagicMock()
+    transactions_processor_instance.get_transaction_count.return_value = 0
+
+    monkeypatch.setattr(
+        endpoints, "AccountsManager", lambda s: accounts_manager_instance
+    )
+    monkeypatch.setattr(
+        endpoints, "TransactionsProcessor", lambda s: transactions_processor_instance
+    )
+
+    endpoints.fund_account(session, "0x" + "6" * 40, 10)
+
+    assert calls == ["credit", "commit"]
+
+
+def test_fund_account_does_not_commit_an_invalid_address(monkeypatch):
+    session = MagicMock()
+    accounts_manager_instance = MagicMock()
+    accounts_manager_instance.is_valid_address.return_value = False
+    monkeypatch.setattr(
+        endpoints, "AccountsManager", lambda s: accounts_manager_instance
+    )
+    monkeypatch.setattr(endpoints, "TransactionsProcessor", MagicMock())
+
+    with pytest.raises(InvalidAddressError):
+        endpoints.fund_account(session, "0x" + "7" * 40, 10)
+
+    session.commit.assert_not_called()
