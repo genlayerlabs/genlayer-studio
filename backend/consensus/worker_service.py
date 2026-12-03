@@ -24,7 +24,6 @@ from loguru import logger
 
 from backend.protocol_rpc.app_lifespan import create_genvm_manager
 
-
 # Configure loguru to route logs correctly for GCP Cloud Logging
 # GCP determines severity by stream: stdout=INFO, stderr=ERROR
 # Route DEBUG/INFO/WARNING to stdout, ERROR/CRITICAL to stderr
@@ -193,20 +192,62 @@ def _get_worker_graceful_shutdown_timeout_seconds() -> int:
     return min(timeout, default_timeout)
 
 
+def _install_shutdown_signal_handlers() -> None:
+    """Flag shutdown on SIGTERM/SIGINT, then let the server handle the signal.
+
+    The worker checks ``shutting_down`` to stop claiming new work. The signal
+    must still reach the handler that was installed before ours (uvicorn's):
+    that is what makes the server exit and run the lifespan shutdown, which
+    releases in-flight claims before Kubernetes sends SIGKILL. Replacing the
+    handler outright left the process running until SIGKILL, stranding any
+    transaction still in flight until the stale-claim recovery timeout and
+    blocking its contract for that long.
+    """
+
+    def install(signum: int) -> None:
+        previous = signal.getsignal(signum)
+
+        def handle_signal(sig, frame):
+            global shutting_down
+            logger.warning(f"Received signal {sig}, initiating graceful shutdown...")
+            shutting_down = True
+            if callable(previous):
+                previous(sig, frame)
+
+        signal.signal(signum, handle_signal)
+
+    install(signal.SIGTERM)
+    install(signal.SIGINT)
+
+
+async def _cancel_active_worker_tasks(
+    active_worker: ConsensusWorker, timeout_seconds: float = 10.0
+) -> None:
+    """Cancel work still running at the shutdown deadline.
+
+    Each task releases its own claim as it unwinds. Without this, a task keeps
+    writing to a transaction after its claim is released and another worker
+    may pick the same transaction up.
+    """
+    tasks = [task for task in active_worker._active_tasks if not task.done()]
+    if not tasks:
+        return
+    for task in tasks:
+        task.cancel()
+    _, still_running = await asyncio.wait(tasks, timeout=timeout_seconds)
+    if still_running:
+        logger.warning(
+            f"{len(still_running)} worker tasks did not stop within "
+            f"{timeout_seconds}s of cancellation"
+        )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Manage the worker lifecycle."""
     global worker, worker_task
 
-    # Set up signal handlers for graceful shutdown
-    def handle_signal(sig, frame):
-        global shutting_down
-        logger.warning(f"Received signal {sig}, initiating graceful shutdown...")
-        shutting_down = True
-        # Worker will check this flag and stop claiming new transactions
-
-    signal.signal(signal.SIGTERM, handle_signal)
-    signal.signal(signal.SIGINT, handle_signal)
+    _install_shutdown_signal_handlers()
 
     logger.info("Starting Consensus Worker Service...")
     print("Starting Consensus Worker Service...")
@@ -432,6 +473,9 @@ async def lifespan(app: FastAPI):
                         f"Still waiting for {len(worker.current_transactions)} transactions / "
                         f"{len(worker._active_tasks)} tasks to complete ({elapsed}s elapsed)..."
                     )
+
+            if worker.current_transactions or worker._active_tasks:
+                await _cancel_active_worker_tasks(worker)
 
             if worker.current_transactions:
                 logger.warning(
