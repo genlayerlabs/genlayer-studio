@@ -1,4 +1,4 @@
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.orm import sessionmaker
 import pytest
 from unittest.mock import patch, MagicMock
@@ -1018,6 +1018,36 @@ class TestGetTransactions:
         assert tp.get_transaction_by_hash(first)["tx_slot"] == "0"
         assert tp.get_transaction_by_hash(other)["tx_slot"] == "0"
         assert tp.get_transaction_by_hash(second)["tx_slot"] == "1"
+
+    def test_transaction_slot_counts_lowercase_and_checksum_rows_together(self, tp):
+        recipient = "0xAcec3A6d871C25F591aBd4fC24054e524BBbF794"
+        first = _make_tx(tp, to_address=recipient, type=TransactionType.RUN_CONTRACT)
+        second = _make_tx(
+            tp, to_address=recipient.lower(), type=TransactionType.RUN_CONTRACT
+        )
+        third = _make_tx(tp, to_address=recipient, type=TransactionType.RUN_CONTRACT)
+
+        assert tp.get_transaction_by_hash(first)["tx_slot"] == "0"
+        assert tp.get_transaction_by_hash(second)["tx_slot"] == "1"
+        assert tp.get_transaction_by_hash(third)["tx_slot"] == "2"
+
+    def test_transaction_slot_lookup_does_not_lowercase_the_column(self, tp):
+        tx_hash = _make_tx(tp, type=TransactionType.RUN_CONTRACT)
+        statements = []
+
+        def record(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        bind = tp.session.get_bind()
+        event.listen(bind, "before_cursor_execute", record)
+        try:
+            tp.get_transaction_by_hash(tx_hash)
+        finally:
+            event.remove(bind, "before_cursor_execute", record)
+
+        slot_queries = [s for s in statements if "queue_order <" in s]
+        assert slot_queries
+        assert all("lower(" not in s.lower() for s in slot_queries)
 
     def test_get_transactions_for_address(self, tp):
         addr_a = "0xAcec3A6d871C25F591aBd4fC24054e524BBbF794"
