@@ -24,7 +24,7 @@ def get_stats(session: Annotated[Session, Depends(get_db_session)]):
 
 @explorer_router.get("/stats/counts")
 def get_stats_counts(session: Annotated[Session, Depends(get_db_session)]):
-    return queries.get_stats_counts(session)
+    return queries.get_stats_counts_cached(session)
 
 
 # ---------------------------------------------------------------------------
