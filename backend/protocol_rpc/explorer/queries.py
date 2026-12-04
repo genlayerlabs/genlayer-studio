@@ -2,6 +2,9 @@
 
 import base64
 import math
+import os
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -143,7 +146,7 @@ def _count_deployed_contracts(session: Session) -> int:
 
 
 def get_stats_counts(session: Session) -> dict:
-    """Lightweight counts for the stats bar (no heavy queries)."""
+    """Counts for the stats bar, read straight from the database."""
     total_tx = session.query(func.count()).select_from(Transactions).scalar() or 0
     total_validators = session.query(func.count()).select_from(Validators).scalar() or 0
     total_contracts = _count_deployed_contracts(session)
@@ -152,6 +155,68 @@ def get_stats_counts(session: Session) -> dict:
         "totalValidators": total_validators,
         "totalContracts": total_contracts,
     }
+
+
+def _read_stats_counts_ttl_seconds() -> float:
+    raw = os.environ.get("EXPLORER_STATS_COUNTS_TTL_SECONDS", "60")
+    try:
+        return max(float(raw), 0.0)
+    except ValueError:
+        return 60.0
+
+
+# The counts scan the whole transactions table (about a second in production)
+# and the explorer asks for them on every page view. The explorer shares its
+# connection pool with the JSON-RPC API, so a burst of these requests used to
+# take every connection and stall the whole pod. One caller refreshes at a
+# time; everyone else gets the last value.
+_STATS_COUNTS_TTL_SECONDS = _read_stats_counts_ttl_seconds()
+_stats_counts_refresh_lock = threading.Lock()
+_stats_counts_cache: tuple[float, dict] | None = None
+
+
+def reset_stats_counts_cache() -> None:
+    """Forget the cached counts (used by tests)."""
+    global _stats_counts_cache
+    _stats_counts_cache = None
+
+
+def get_stats_counts_cached(session: Session) -> dict:
+    """Return the stats-bar counts, reading the database at most once per TTL.
+
+    While one caller refreshes, others return the previous value instead of
+    queueing behind it. Only callers that arrive before the first value exists
+    wait, and they wait on a lock, not on a database connection.
+    """
+    global _stats_counts_cache
+
+    def _fresh() -> dict | None:
+        cached = _stats_counts_cache
+        if cached is None:
+            return None
+        if time.monotonic() - cached[0] >= _STATS_COUNTS_TTL_SECONDS:
+            return None
+        return dict(cached[1])
+
+    fresh = _fresh()
+    if fresh is not None:
+        return fresh
+
+    stale = _stats_counts_cache
+    if stale is not None and not _stats_counts_refresh_lock.acquire(blocking=False):
+        return dict(stale[1])
+    if stale is None:
+        _stats_counts_refresh_lock.acquire()
+
+    try:
+        fresh = _fresh()
+        if fresh is not None:
+            return fresh
+        counts = get_stats_counts(session)
+        _stats_counts_cache = (time.monotonic(), dict(counts))
+        return counts
+    finally:
+        _stats_counts_refresh_lock.release()
 
 
 def get_stats(session: Session) -> dict:
