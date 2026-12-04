@@ -910,6 +910,19 @@ class TransactionsProcessor:
             transaction_data["last_leader"] = ""
         return transaction_data
 
+    @staticmethod
+    def _address_spellings(address: str) -> list[str]:
+        """Spellings an address is stored under: as given, lowercase, checksum.
+
+        Matching on these keeps the lookup on the ``to_address`` indexes.
+        Comparing ``lower(to_address)`` instead reads the whole table.
+        """
+
+        spellings = {address, address.lower()}
+        if is_address(address):
+            spellings.add(to_checksum_address(address))
+        return sorted(spellings)
+
     def _transaction_issued_slot(self, transaction: Transactions) -> int:
         """Return Consensus' recipient-scoped, zero-based issuance slot.
 
@@ -927,8 +940,9 @@ class TransactionsProcessor:
         return int(
             self.session.query(func.count(Transactions.hash))
             .filter(
-                func.lower(Transactions.to_address)
-                == str(transaction.to_address).lower(),
+                Transactions.to_address.in_(
+                    self._address_spellings(str(transaction.to_address))
+                ),
                 Transactions.type != TransactionType.SEND.value,
                 Transactions.queue_order < transaction.queue_order,
             )
