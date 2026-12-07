@@ -31,24 +31,19 @@ const CHAINS: Record<NetworkName, GenLayerChain> = {
 
 const STORAGE_KEY = 'networkStore.currentNetwork';
 
-// The Bradbury preset points at the rollup RPC, which serves no gen_* methods.
+// The Bradbury and Clarke presets point at the rollup RPC, which serves no
+// gen_* methods, so GenLayer reads go to a full node of each network.
 const BRADBURY_NODE_RPC_URL = 'https://rpc.bradbury.genlayer.com';
-
-// Clarke has no default node: its preset also points at the rollup RPC, so the
-// deployment has to name the Clarke full node in `VITE_CLARKE_NODE_RPC_URL`.
-function getClarkeNodeRpcUrl(): string {
-  return getRuntimeConfig('VITE_CLARKE_NODE_RPC_URL', '');
-}
+const CLARKE_NODE_RPC_URL = 'https://rpc.clarke.genlayer.com';
 
 // One deployment-configured Studio network plus the testnets are
 // runtime-selectable. Asimov shares Bradbury's chain ID so it is not exposed
 // as a separate dropdown entry; reachable only via a deployment-time
-// `VITE_GENLAYER_NETWORK` override. Clarke is offered only once it has a node.
-function getSelectableTestnetNetworks(): NetworkName[] {
-  return getClarkeNodeRpcUrl()
-    ? ['testnetBradbury', 'testnetClarke']
-    : ['testnetBradbury'];
-}
+// `VITE_GENLAYER_NETWORK` override.
+const SELECTABLE_TESTNET_NETWORKS: NetworkName[] = [
+  'testnetBradbury',
+  'testnetClarke',
+];
 
 /**
  * Identifies whose records a stored contract or transaction is. Clarke and
@@ -154,8 +149,8 @@ export const useNetworkStore = defineStore('networkStore', () => {
         BRADBURY_NODE_RPC_URL,
       );
     }
-    if (currentNetwork.value === 'testnetClarke' && getClarkeNodeRpcUrl()) {
-      return getClarkeNodeRpcUrl();
+    if (currentNetwork.value === 'testnetClarke') {
+      return getRuntimeConfig('VITE_CLARKE_NODE_RPC_URL', CLARKE_NODE_RPC_URL);
     }
     return chain.value.rpcUrls?.default?.http?.[0] ?? '';
   });
@@ -178,7 +173,7 @@ export const useNetworkStore = defineStore('networkStore', () => {
   >(() => {
     const selectableNetworks: NetworkName[] = [
       getSelectableStudioNetwork(),
-      ...getSelectableTestnetNetworks(),
+      ...SELECTABLE_TESTNET_NETWORKS,
     ];
 
     const list = selectableNetworks.map((name) => {
