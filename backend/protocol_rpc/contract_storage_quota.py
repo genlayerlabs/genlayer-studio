@@ -9,6 +9,11 @@ Unset MAX_CONTRACT_SNAPSHOT_BYTES_PER_DAY disables it (self-hosted
 default). Redis failures fail open. The first write of the day is always
 allowed so a contract whose single snapshot exceeds the daily budget is
 not hard-locked.
+
+Rows in contract_storage_quota_overrides replace the global budget for a
+single contract (a higher or lower limit, or NULL for no limit), so the
+global budget can stay low while specific contracts are allowed more.
+Overrides only apply while the global budget is set.
 """
 
 from __future__ import annotations
@@ -109,6 +114,34 @@ def daily_byte_limit() -> int | None:
     return _parse_optional_positive_int("MAX_CONTRACT_SNAPSHOT_BYTES_PER_DAY")
 
 
+def contract_override(session, address: str) -> tuple[bool, int | None]:
+    """Return (has_override, daily_bytes_limit) for a checksummed address.
+
+    ``daily_bytes_limit`` None with ``has_override`` True means exempt.
+    """
+    row = session.execute(
+        text(
+            "SELECT daily_bytes_limit FROM contract_storage_quota_overrides "
+            "WHERE address = :addr"
+        ),
+        {"addr": address},
+    ).first()
+    if row is None:
+        return False, None
+    return True, row[0]
+
+
+def effective_daily_byte_limit(session, address: str) -> tuple[int | None, bool]:
+    """Return (limit, is_override). limit None means no quota applies."""
+    global_limit = daily_byte_limit()
+    if global_limit is None:
+        return None, False
+    has_override, override_limit = contract_override(session, address)
+    if has_override:
+        return override_limit, True
+    return global_limit, False
+
+
 def snapshot_cost_bytes(live_state_column_size: int | None) -> int:
     """Estimate the next snapshot from the already-complete live state row.
 
@@ -150,6 +183,18 @@ def _get_redis():
         logger.exception("Failed to connect Redis for contract storage quota")
         _redis_client = None
     return _redis_client
+
+
+def used_today(address: str) -> int | None:
+    """Bytes charged to ``address`` today, or None when Redis is unavailable."""
+    redis_client = _get_redis()
+    if redis_client is None:
+        return None
+    try:
+        return int(redis_client.get(redis_key(address)) or 0)
+    except Exception:
+        logger.exception("Failed to read contract storage quota usage")
+        return None
 
 
 def live_state_column_size(session, address: str) -> int | None:
@@ -195,14 +240,17 @@ def enforce_contract_storage_quota(
     session, to_address: str | None, transaction_hash: str
 ) -> StorageQuotaReservation | None:
     """Raise StorageQuotaExceeded when the contract is over its daily budget."""
-    limit = daily_byte_limit()
-    if limit is None or to_address is None:
+    if to_address is None or daily_byte_limit() is None:
         return
 
     try:
         to_address = to_checksum_address(to_address)
     except Exception:
         pass
+
+    limit, is_override = effective_daily_byte_limit(session, to_address)
+    if limit is None:
+        return
 
     size = live_state_column_size(session, to_address)
     cost = snapshot_cost_bytes(size)
@@ -238,5 +286,6 @@ def enforce_contract_storage_quota(
             "used": used,
             "limit": limit,
             "cost": cost,
+            "override": is_override,
         },
     )
