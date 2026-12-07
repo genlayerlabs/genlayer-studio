@@ -5,7 +5,23 @@ This script configures uvicorn logging before starting the worker service.
 """
 
 import os
+import signal
 import sys
+
+
+def _exit_on_early_signal(signum, frame):
+    """Exit if asked to stop before the server has taken over signal handling.
+
+    This process is PID 1 in its container, and the kernel drops SIGTERM for
+    PID 1 while no handler is installed. Until uvicorn installs its own, a
+    termination request sent during the imports below would be lost and the
+    worker would start, and claim transactions, inside a pod that is already
+    being deleted.
+    """
+    raise SystemExit(128 + signum)
+
+
+signal.signal(signal.SIGTERM, _exit_on_early_signal)
 
 # Add the app directory to the path
 sys.path.insert(0, "/app")

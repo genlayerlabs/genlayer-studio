@@ -265,3 +265,26 @@ def test_a_tracked_transaction_counts_as_unfinished_work():
     )
 
     assert worker_service._has_unfinished_work(fake_worker) is True
+
+
+def test_run_worker_handles_sigterm_before_the_server_starts():
+    """A stop request during the entry point's imports must not be dropped."""
+    script = textwrap.dedent(
+        """
+        import os, signal, sys
+        import backend.consensus.run_worker as run_worker
+        assert signal.getsignal(signal.SIGTERM) is run_worker._exit_on_early_signal
+        os.kill(os.getpid(), signal.SIGTERM)
+        signal.pause()
+        sys.exit(1)
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=os.getcwd(),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 128 + signal.SIGTERM, result.stderr
