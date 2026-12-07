@@ -741,6 +741,130 @@ class ConsensusWorker:
                 )
             raise
 
+    def requeue_interrupted_transaction(
+        self, session: Session, transaction_hash: str
+    ) -> bool:
+        """Return a transaction this worker was still running to the queue.
+
+        Used when the worker shuts down mid-consensus. The transaction goes
+        back to PENDING with its partial consensus state cleared, as
+        stale-claim recovery would leave it, but ``recovery_count`` is not
+        incremented: a pod being scaled down says nothing about whether the
+        transaction can complete.
+
+        Only transactions that are mid-consensus and owned by this worker are
+        touched. Agreed results awaiting finalization and admitted appeals
+        keep their state; the caller releases those claims as usual.
+
+        Returns:
+            True if the transaction was requeued.
+        """
+        row = session.execute(
+            text(
+                """
+                UPDATE transactions
+                SET blocked_at = NULL,
+                    worker_id = NULL,
+                    consensus_data = NULL,
+                    consensus_history = NULL,
+                    status = 'PENDING'
+                WHERE hash = :hash
+                  AND worker_id = :worker_id
+                  AND status IN :consensus_statuses
+                  AND NOT (data ? :appeal_snapshot_key)
+                RETURNING hash
+                """
+            ).bindparams(bindparam("consensus_statuses", expanding=True)),
+            {
+                "hash": transaction_hash,
+                "worker_id": self.worker_id,
+                "consensus_statuses": list(self._CONSENSUS_RECOVERABLE_STATUSES),
+                "appeal_snapshot_key": APPEAL_RECOVERY_SNAPSHOT_KEY,
+            },
+        ).first()
+        session.commit()
+        return row is not None
+
+    def _is_stopping(self) -> bool:
+        """True once the worker was told to stop (preStop hook or signal)."""
+        return not self.running or bool(self.should_shutdown and self.should_shutdown())
+
+    def _requeue_interrupted_transaction(self, transaction_hash: str) -> bool:
+        """Requeue with a fresh session; never raises (runs while unwinding)."""
+        try:
+            with self.get_session() as requeue_session:
+                requeued = self.requeue_interrupted_transaction(
+                    requeue_session, transaction_hash
+                )
+        except Exception as requeue_error:
+            logger.error(
+                f"[Worker {self.worker_id}] Failed to requeue interrupted "
+                f"transaction {transaction_hash}: {requeue_error}",
+                exc_info=True,
+            )
+            return False
+        if requeued:
+            logger.info(
+                f"[Worker {self.worker_id}] Requeued transaction "
+                f"{transaction_hash} interrupted by shutdown"
+            )
+        return requeued
+
+    def release_owned_claims(self, session: Session) -> list[str]:
+        """Give up every claim this worker still holds in the database.
+
+        Shutdown safety net for claims that no running task will release, for
+        example a transaction claimed just before the worker stopped whose
+        task never started. Mid-consensus transactions are requeued; anything
+        else only has its claim cleared so its state survives.
+
+        Call it only once every processing task has stopped: a live task could
+        otherwise keep writing to a transaction another worker has picked up.
+
+        Both statements filter on ``blocked_at IS NOT NULL`` so they read the
+        partial index over active claims instead of the whole table.
+
+        Returns:
+            Hashes of the transactions whose claim was given up.
+        """
+        requeued = session.execute(
+            text(
+                """
+                UPDATE transactions
+                SET blocked_at = NULL,
+                    worker_id = NULL,
+                    consensus_data = NULL,
+                    consensus_history = NULL,
+                    status = 'PENDING'
+                WHERE worker_id = :worker_id
+                  AND blocked_at IS NOT NULL
+                  AND status IN :consensus_statuses
+                  AND NOT (data ? :appeal_snapshot_key)
+                RETURNING hash
+                """
+            ).bindparams(bindparam("consensus_statuses", expanding=True)),
+            {
+                "worker_id": self.worker_id,
+                "consensus_statuses": list(self._CONSENSUS_RECOVERABLE_STATUSES),
+                "appeal_snapshot_key": APPEAL_RECOVERY_SNAPSHOT_KEY,
+            },
+        ).fetchall()
+        released = session.execute(
+            text(
+                """
+                UPDATE transactions
+                SET blocked_at = NULL,
+                    worker_id = NULL
+                WHERE worker_id = :worker_id
+                  AND blocked_at IS NOT NULL
+                RETURNING hash
+                """
+            ),
+            {"worker_id": self.worker_id},
+        ).fetchall()
+        session.commit()
+        return [row.hash for row in requeued] + [row.hash for row in released]
+
     def reset_transaction(self, session: Session, transaction_hash: str):
         """
         Fully reset a transaction back to PENDING status after a GenVM internal error.
@@ -1006,6 +1130,16 @@ class ConsensusWorker:
                             self.running = False
         except (ContractNotFoundError, _NoValidatorsError):
             # Re-raise for specific handling by caller
+            raise
+        except asyncio.CancelledError:
+            # Shutdown cancels processing tasks. That work was interrupted, it
+            # did not fail: put the transaction back in the queue now. A plain
+            # release would leave it mid-consensus with no owner, and
+            # stale-claim recovery would then reset it at the cost of one of
+            # its recovery cycles. Any other cancellation keeps the old
+            # behavior, so a transaction that cancels itself is still capped.
+            if self._is_stopping() and not protected_appeal_work:
+                transaction_reset = self._requeue_interrupted_transaction(tx_hash)
             raise
         except Exception as e:
             logger.exception(
