@@ -250,6 +250,19 @@ async def _cancel_active_worker_tasks(
         await asyncio.wait(tasks, timeout=min(1.0, remaining))
 
 
+def _has_unfinished_work(active_worker: ConsensusWorker) -> bool:
+    """True while the worker still tracks a transaction or a running task.
+
+    Finished tasks do not count. Only the worker's main loop removes them
+    from ``_active_tasks``, and that loop has already exited by the time
+    shutdown waits here, so counting them made every shutdown wait out the
+    full graceful timeout after its last transaction had completed.
+    """
+    return bool(active_worker.current_transactions) or any(
+        not task.done() for task in active_worker._active_tasks
+    )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Manage the worker lifecycle."""
@@ -459,10 +472,12 @@ async def lifespan(app: FastAPI):
         logger.info("Shutting down Consensus Worker Service...")
         print("Shutting down Consensus Worker Service...")
 
+        all_tasks_stopped = True
+
         # Wait for current transactions to complete (graceful shutdown)
-        if worker and (worker.current_transactions or worker._active_tasks):
+        if worker and _has_unfinished_work(worker):
             tx_count = len(worker.current_transactions)
-            task_count = len(worker._active_tasks)
+            task_count = sum(1 for task in worker._active_tasks if not task.done())
             logger.info(
                 f"Waiting for {tx_count} transactions / {task_count} tasks to complete before shutdown..."
             )
@@ -473,19 +488,20 @@ async def lifespan(app: FastAPI):
             graceful_timeout = _get_worker_graceful_shutdown_timeout_seconds()
             start_time = time.time()
 
-            while (worker.current_transactions or worker._active_tasks) and (
-                time.time() - start_time
-            ) < graceful_timeout:
+            while (
+                _has_unfinished_work(worker)
+                and (time.time() - start_time) < graceful_timeout
+            ):
                 await asyncio.sleep(1)
                 elapsed = int(time.time() - start_time)
                 if elapsed % 10 == 0:  # Log every 10 seconds
                     logger.info(
                         f"Still waiting for {len(worker.current_transactions)} transactions / "
-                        f"{len(worker._active_tasks)} tasks to complete ({elapsed}s elapsed)..."
+                        f"{sum(1 for task in worker._active_tasks if not task.done())} "
+                        f"tasks to complete ({elapsed}s elapsed)..."
                     )
 
-            all_tasks_stopped = True
-            if worker.current_transactions or worker._active_tasks:
+            if _has_unfinished_work(worker):
                 all_tasks_stopped = await _cancel_active_worker_tasks(worker)
 
             # Only claims whose task has stopped are safe to hand to another
@@ -515,6 +531,22 @@ async def lifespan(app: FastAPI):
                         )
                 # Clear worker state
                 worker.current_transactions.clear()
+
+        # Safety net: nothing this worker still owns in the database may
+        # outlive it, or that contract stays blocked until stale-claim
+        # recovery. Skipped while a task is still running, for the same reason
+        # as above.
+        if worker and all_tasks_stopped:
+            try:
+                with worker.get_session() as release_session:
+                    leftover = worker.release_owned_claims(release_session)
+                if leftover:
+                    logger.warning(
+                        f"Gave up {len(leftover)} claims still held at shutdown: "
+                        f"{', '.join(leftover)}"
+                    )
+            except Exception as e:
+                logger.exception(f"Failed to give up remaining claims at shutdown: {e}")
 
         if worker:
             worker.stop()
