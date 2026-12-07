@@ -238,3 +238,53 @@ async def test_cancel_active_worker_tasks_retries_an_absorbed_cancellation():
     assert stopped is True
     assert absorbed == ["first"]
     assert task.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_finished_tasks_do_not_count_as_unfinished_work():
+    finished = asyncio.create_task(asyncio.sleep(0))
+    await finished
+    fake_worker = SimpleNamespace(current_transactions={}, _active_tasks={finished})
+
+    assert worker_service._has_unfinished_work(fake_worker) is False
+
+
+@pytest.mark.asyncio
+async def test_a_running_task_counts_as_unfinished_work():
+    running = asyncio.create_task(asyncio.sleep(3600))
+    fake_worker = SimpleNamespace(current_transactions={}, _active_tasks={running})
+    try:
+        assert worker_service._has_unfinished_work(fake_worker) is True
+    finally:
+        running.cancel()
+
+
+def test_a_tracked_transaction_counts_as_unfinished_work():
+    fake_worker = SimpleNamespace(
+        current_transactions={"0xa": {"hash": "0xa"}}, _active_tasks=set()
+    )
+
+    assert worker_service._has_unfinished_work(fake_worker) is True
+
+
+def test_run_worker_handles_sigterm_before_the_server_starts():
+    """A stop request during the entry point's imports must not be dropped."""
+    script = textwrap.dedent(
+        """
+        import os, signal, sys
+        import backend.consensus.run_worker as run_worker
+        assert signal.getsignal(signal.SIGTERM) is run_worker._exit_on_early_signal
+        os.kill(os.getpid(), signal.SIGTERM)
+        signal.pause()
+        sys.exit(1)
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=os.getcwd(),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 128 + signal.SIGTERM, result.stderr
