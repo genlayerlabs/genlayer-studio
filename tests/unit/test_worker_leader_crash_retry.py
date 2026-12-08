@@ -151,6 +151,9 @@ class TestLeaderCrashRetryCap:
 
         # Status pushed to ACCEPTED, consensus_data carries the synthetic receipt
         assert tx_row.status == TransactionStatus.ACCEPTED
+        # The claim goes with it, or finalization cannot pick the row up.
+        assert tx_row.blocked_at is None
+        assert tx_row.worker_id is None
         cd = tx_row.consensus_data
         assert cd["votes"] == {}
         assert cd["validators"] == []
