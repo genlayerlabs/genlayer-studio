@@ -1070,8 +1070,9 @@ class ConsensusWorker:
                     cap_hit = await self._handle_leader_crash_retry(tx_hash, tx_type, e)
 
                 if cap_hit:
-                    # Transaction finalized with synthetic error receipt by the
-                    # helper above. Don't release/reset — it's in ACCEPTED now.
+                    # The helper above settled the transaction as ACCEPTED with
+                    # a synthetic error receipt and gave up the claim with it,
+                    # so there is nothing left to release or reset.
                     transaction_reset = True
                 else:
                     if e.is_fatal and _TRANSIENT_LEADER_FATAL_CAUSES.intersection(
@@ -1972,6 +1973,13 @@ class ConsensusWorker:
             tx = error_session.query(Transactions).filter_by(hash=tx_hash).one()
             tx.status = TransactionStatus.ACCEPTED
             tx.timestamp_awaiting_finalization = int(time.time())
+            # Give up the claim in the same commit. The caller skips its
+            # release because the transaction is settled, so a claim left here
+            # would keep finalization away from this transaction, and from the
+            # ones queued behind it on the contract, until stale-claim recovery
+            # clears it 30 minutes later.
+            tx.blocked_at = None
+            tx.worker_id = None
             tx.consensus_data = {
                 "votes": {},
                 "leader_receipt": [error_receipt],
