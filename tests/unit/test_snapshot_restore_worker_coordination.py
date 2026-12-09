@@ -621,48 +621,34 @@ async def test_gate_rechecked_after_backoff_release_commits():
     t.assert_not_awaited()
 
 
-@pytest.mark.asyncio
-async def test_worker_does_not_claim_without_its_liveness_lock():
-    worker = _make_worker()
-    worker.liveness_ok = False
-    with (
-        patch.object(worker_control, "claim_gate_open", return_value=True),
-        patch.object(worker, "claim_next_appeal", new_callable=AsyncMock) as a,
-        patch.object(worker, "claim_next_transaction", new_callable=AsyncMock) as t,
-    ):
-        assert await worker._try_claim_work(MagicMock(spec=Session)) is False
-    a.assert_not_awaited()
-    t.assert_not_awaited()
-
-
 class _FakeLiveness:
     def __init__(self, held_results, acquire_results):
         self.held_results = list(held_results)
         self.acquire_results = list(acquire_results)
         self.closed = 0
+        self.conn = None
 
     def held(self):
         return self.held_results.pop(0)
 
     def acquire(self):
-        return self.acquire_results.pop(0)
+        ok = self.acquire_results.pop(0)
+        self.conn = object() if ok else None
+        return ok
 
     def close(self):
         self.closed += 1
 
 
 @pytest.mark.asyncio
-async def test_maintain_liveness_drops_work_when_lock_is_lost_then_reacquires():
+async def test_maintain_liveness_reacquires_without_touching_in_flight_work():
+    """A failed liveness probe only logs and re-acquires: in-flight tasks keep
+    running and claiming is not interrupted."""
     worker = _make_worker()
-    worker.liveness_ok = False
-    states = []
-
-    async def release():
-        states.append(("release", worker.liveness_ok))
-        return None
-
-    worker.release_in_flight = release
-    # start: acquire ok; tick 2: lost, re-acquire fails; tick 3: re-acquire ok
+    running = asyncio.create_task(asyncio.sleep(3600))
+    worker._active_tasks.add(running)
+    worker.release_in_flight = AsyncMock()
+    # start: acquire ok; probe 1 ok; probe 2 lost -> re-acquire fails; then ok
     liveness = _FakeLiveness(
         held_results=[True, False], acquire_results=[True, False, True]
     )
@@ -670,23 +656,21 @@ async def test_maintain_liveness_drops_work_when_lock_is_lost_then_reacquires():
 
     async def fake_sleep(_):
         nonlocal ticks
-        states.append(("tick", worker.liveness_ok))
         ticks += 1
         if ticks >= 4:
             raise asyncio.CancelledError
 
-    with patch.object(worker_control.asyncio, "sleep", side_effect=fake_sleep):
-        with pytest.raises(asyncio.CancelledError):
-            await worker_control.maintain_liveness(worker, liveness, interval=0)
-
-    assert states == [
-        ("tick", True),  # acquired at start
-        ("tick", True),  # still held
-        ("release", False),  # lost: claiming already stopped when work is dropped
-        ("tick", False),  # re-acquire failed: still not claiming
-        ("tick", True),  # re-acquired
-    ]
-    assert liveness.closed == 1
+    try:
+        with patch.object(worker_control.asyncio, "sleep", side_effect=fake_sleep):
+            with pytest.raises(asyncio.CancelledError):
+                await worker_control.maintain_liveness(worker, liveness, interval=0)
+        assert not running.done()
+        assert worker._active_tasks == {running}
+        worker.release_in_flight.assert_not_awaited()
+        assert liveness.acquire_results == []
+        assert liveness.conn is not None
+    finally:
+        running.cancel()
 
 
 @pytest.mark.asyncio

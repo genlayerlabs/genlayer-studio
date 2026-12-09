@@ -396,9 +396,7 @@ async def lifespan(app: FastAPI):
 
     # Liveness lock: lets a snapshot restore confirm this worker is gone (Postgres
     # drops the lock with our connection) instead of guessing from claim age.
-    # No claims until it is held.
     liveness = worker_control.WorkerLiveness(engine, worker.worker_id)
-    worker.liveness_ok = False
     liveness_task = asyncio.create_task(
         worker_control.maintain_liveness(worker, liveness)
     )

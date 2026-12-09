@@ -41,6 +41,19 @@ top of the restored state. The protocol is:
    RPC process dies, Postgres drops both locks with its connection.
 
 All DB work runs in worker threads so the RPC event loop is never blocked.
+
+Operational constraints:
+
+* The restore gate and the liveness lock are *session-level* advisory locks,
+  so the engine must reach Postgres directly or through a session-mode pooler;
+  a transaction-mode pooler would drop them between statements. The Studio's
+  compose files connect directly.
+* Workers of a previous version hold no liveness lock, have no fence and do
+  not subscribe to the control channel, so their claims count as abandoned.
+  Do not restore a snapshot during a rolling deploy.
+* Two workers sharing a ``WORKER_ID`` share one liveness key: only one holds
+  the lock, the other keeps retrying and logging. This errs on the safe side
+  (the id looks alive while either runs) and never disturbs processing.
 """
 
 import asyncio
@@ -505,32 +518,31 @@ async def wait_for_claims_released(
 async def maintain_liveness(worker, liveness: WorkerLiveness, interval: float = 5.0):
     """Worker side: hold the liveness lock for as long as the worker runs.
 
-    The worker must not claim while it doesn't hold the lock (a restore would
-    treat its claims as abandoned), so ``worker.liveness_ok`` gates claiming.
-    If the lock is lost, claiming stops at once and in-flight work is dropped
-    before the lock is re-acquired.
+    The lock is only the restore's "this claim's owner is confirmed gone"
+    signal. Losing it (a dropped connection, a failover) must not disturb the
+    worker: in-flight work keeps running and claiming continues, because the
+    restore gate, the release event and the epoch write fence already keep a
+    restore safe against a worker whose claims it ignores. Losing the lock
+    therefore only logs and re-acquires it.
     """
     while True:
-        if worker.liveness_ok and not await asyncio.to_thread(liveness.held):
-            worker.liveness_ok = False
-            logger.error(
-                f"Worker {worker.worker_id} lost its liveness lock; dropping "
-                "in-flight work before re-acquiring it"
-            )
-            await worker.release_in_flight()
-            await asyncio.to_thread(liveness.close)
-        if not worker.liveness_ok:
+        held = bool(liveness.conn) and await asyncio.to_thread(liveness.held)
+        if not held:
+            if liveness.conn is not None:
+                logger.warning(
+                    f"Worker {worker.worker_id} lost its liveness lock; "
+                    "re-acquiring it (in-flight work is not affected)"
+                )
             try:
                 acquired = await asyncio.to_thread(liveness.acquire)
             except Exception as e:
                 acquired = False
                 logger.error(f"Worker {worker.worker_id} liveness lock failed: {e}")
             if acquired:
-                worker.liveness_ok = True
                 logger.info(f"Worker {worker.worker_id} holds its liveness lock")
             else:
                 logger.warning(
                     f"Worker {worker.worker_id} could not take its liveness lock; "
-                    "not claiming work until it can"
+                    "will retry"
                 )
         await asyncio.sleep(interval)

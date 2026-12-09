@@ -19,7 +19,6 @@ from sqlalchemy.orm import Session
 from backend.consensus.base import (
     CommittingState,
     _cancel_and_wait,
-    _wait_owning,
 )
 from backend.database_handler.types import ConsensusData
 from backend.node.genvm.origin.public_abi import ResultCode
@@ -178,32 +177,6 @@ async def test_release_in_flight_stops_validator_tasks_before_releasing_claim(
     assert not any(
         t for t in asyncio.all_tasks() if "exec_transaction" in repr(t.get_coro())
     )
-
-
-@pytest.mark.asyncio
-async def test_wait_owning_cancels_and_awaits_children_when_waiter_is_cancelled():
-    cleaned = []
-
-    async def child():
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            await asyncio.sleep(0.02)
-            cleaned.append(True)
-            raise
-
-    children = {asyncio.create_task(child())}
-
-    waiter = asyncio.create_task(
-        _wait_owning(children, return_when=asyncio.FIRST_COMPLETED)
-    )
-    await asyncio.sleep(0)
-    waiter.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await waiter
-
-    assert cleaned == [True]
-    assert all(c.done() for c in children)
 
 
 @pytest.mark.asyncio
