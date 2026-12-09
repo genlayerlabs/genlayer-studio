@@ -59,10 +59,18 @@ The total sum of all balances should remain the same before and after the transa
                 .replace("```json", "")
                 .replace("```", "")
             )
-            # strict_eq compares the returned string byte for byte, and a real
-            # LLM varies indentation and key order between validators even when
-            # the content is identical. Canonicalise so only the content counts.
-            return json.dumps(json.loads(raw), sort_keys=True)
+            # strict_eq compares bytes: keep only the parsed fields the contract uses
+            parsed = json.loads(raw)
+            return json.dumps(
+                {
+                    "transaction_success": bool(parsed["transaction_success"]),
+                    "updated_balances": {
+                        Address(k).as_hex: int(v)
+                        for k, v in parsed["updated_balances"].items()
+                    },
+                },
+                sort_keys=True,
+            )
 
         final_result = gl.eq_principle.strict_eq(get_transfer_result)
 

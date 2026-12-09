@@ -109,14 +109,23 @@ class TestLlmErc20:
         contract = direct_deploy(str(EXAMPLES_DIR / "llm_erc20.py"), 1000)
         import genlayer as gl
 
-        for answer in (compact, reformatted):
+        noisy = (
+            '{"transaction_success": true, "transaction_error": "n/a", "note": "ok", '
+            '"updated_balances": {"'
+            + alice_hex.upper().replace("0X", "0x")
+            + '": 900.0, "'
+            + bob_hex.upper().replace("0X", "0x")
+            + '": "100"}}'
+        )
+
+        for answer in (compact, reformatted, noisy):
             with mock.patch.object(
                 gl.nondet, "exec_prompt", return_value=answer
             ), mock.patch.object(gl.eq_principle, "strict_eq", capture_strict_eq):
                 contract.transfer(100, bob_hex)
 
-        assert len(compared) == 2
-        assert compared[0] == compared[1]
+        assert len(compared) == 3
+        assert compared[0] == compared[1] == compared[2]
 
 
 class TestPayableEscrow:
