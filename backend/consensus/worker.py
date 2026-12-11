@@ -218,6 +218,9 @@ class ConsensusWorker:
         # been released (RPC timed out) — so the final sweep can only ever
         # touch claims that existed before the release started.
         self._releases_in_progress = 0
+        # Tasks cancelled by release_in_flight(); they stay marked until they
+        # finish, however long their cleanup takes.
+        self._release_cancelled_tasks: set[asyncio.Task] = set()
         # Bound on waiting for cancelled tasks to finish their cleanup.
         self.release_timeout_seconds = worker_control.DEFAULT_RELEASE_TIMEOUT_SECONDS
 
@@ -1012,6 +1015,11 @@ class ConsensusWorker:
             f"cancelling {len(tasks)} task(s)"
         )
         for task in tasks:
+            # Remember, per task, that the restore interrupted it on purpose:
+            # its cleanup may finish after this release has returned (bounded
+            # wait below), when ``is_releasing`` is already false.
+            self._release_cancelled_tasks.add(task)
+            task.add_done_callback(self._release_cancelled_tasks.discard)
             task.cancel()
         # Drop them from the active set right away so run() never sees them.
         self._active_tasks.difference_update(tasks)
@@ -1258,7 +1266,12 @@ class ConsensusWorker:
             # A snapshot restore releasing in-flight work is the same kind of
             # interruption: if the restore then aborts, the transaction must
             # be retryable at once without spending a recovery cycle.
-            if (self._is_stopping() or self.is_releasing) and not protected_appeal_work:
+            released_by_restore = (
+                asyncio.current_task() in self._release_cancelled_tasks
+            )
+            if (
+                self._is_stopping() or released_by_restore
+            ) and not protected_appeal_work:
                 transaction_reset = self._requeue_interrupted_transaction(tx_hash)
             raise
         except Exception as e:

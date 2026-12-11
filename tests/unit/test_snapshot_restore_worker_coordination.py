@@ -204,6 +204,46 @@ async def test_release_in_flight_is_bounded_when_cleanup_hangs():
 
 
 @pytest.mark.asyncio
+async def test_task_cancelled_by_release_is_requeued_even_after_release_returned():
+    """Cleanup that outlasts the release timeout still counts as an intentional
+    interruption: the transaction is requeued, not left for recovery to charge."""
+    worker = _make_worker()
+    worker.release_timeout_seconds = 0.05
+    started = asyncio.Event()
+    unblock = asyncio.Event()
+
+    async def slow_cleanup():
+        async with worker._transaction_context("0xtx", {}, MagicMock(spec=Session)):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await unblock.wait()
+                raise
+
+    with (
+        patch.object(
+            worker, "_requeue_interrupted_transaction", return_value=True
+        ) as requeue,
+        patch.object(worker, "release_transaction"),
+        patch.object(worker, "release_all_claims", return_value=0),
+    ):
+        task = asyncio.create_task(slow_cleanup())
+        worker._active_tasks.add(task)
+        await started.wait()
+
+        await asyncio.wait_for(worker.release_in_flight(), 2)
+        assert not worker.is_releasing and not task.done()
+
+        unblock.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    requeue.assert_called_once_with("0xtx")
+    assert task not in worker._release_cancelled_tasks
+
+
+@pytest.mark.asyncio
 async def test_control_event_dispatch():
     worker = _make_worker()
     with patch.object(worker, "release_in_flight", new_callable=AsyncMock) as rel:
