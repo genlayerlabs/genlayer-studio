@@ -206,6 +206,49 @@ async def test_cancelled_processing_requeues_instead_of_orphaning(
     assert _hash("a6") not in worker.current_transactions
 
 
+@pytest.mark.asyncio
+async def test_snapshot_release_requeues_so_an_aborted_restore_costs_no_recovery_cycle(
+    engine: Engine, worker: ConsensusWorker, session: Session
+):
+    """release_in_flight() interrupts work on purpose. If the restore then
+    aborts, the transaction must be immediately retryable (PENDING) and keep
+    its recovery budget instead of waiting for stale-claim recovery to charge
+    a cycle."""
+    _setup_contract(engine)
+    _insert_tx(
+        session,
+        tx_hash=_hash("a8"),
+        status="COMMITTING",
+        nonce=0,
+        consensus_history=HISTORY,
+        blocked_at_offset_seconds=-60,
+        worker_id=worker.worker_id,
+        recovery_count=2,
+    )
+    started = asyncio.Event()
+
+    async def process():
+        with worker.get_session() as task_session:
+            async with worker._transaction_context(
+                _hash("a8"), {"hash": _hash("a8"), "data": {}}, task_session
+            ):
+                started.set()
+                await asyncio.sleep(3600)
+
+    task = asyncio.create_task(process())
+    worker._active_tasks.add(task)
+    await started.wait()
+
+    await worker.release_in_flight()  # the restore is then aborted
+
+    row = _row(session, _hash("a8"))
+    assert row.status == "PENDING"
+    assert row.worker_id is None
+    assert row.blocked_at is None
+    assert row.recovery_count == 2
+    assert worker.running  # the worker itself keeps running
+
+
 def test_release_owned_claims_gives_up_everything_the_worker_holds(
     engine: Engine, worker: ConsensusWorker, session: Session
 ):

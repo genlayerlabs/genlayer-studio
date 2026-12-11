@@ -524,9 +524,14 @@ async def maintain_liveness(worker, liveness: WorkerLiveness, interval: float = 
     restore gate, the release event and the epoch write fence already keep a
     restore safe against a worker whose claims it ignores. Losing the lock
     therefore only logs and re-acquires it.
+
+    Blocking calls go through ``run_blocking``: when the monitor is cancelled
+    at shutdown, the probe or acquisition thread still finishes before the
+    cancellation propagates, so the caller can close ``liveness`` afterwards
+    without racing a connection that is still being opened.
     """
     while True:
-        held = bool(liveness.conn) and await asyncio.to_thread(liveness.held)
+        held = bool(liveness.conn) and await run_blocking(liveness.held)
         if not held:
             if liveness.conn is not None:
                 logger.warning(
@@ -534,7 +539,7 @@ async def maintain_liveness(worker, liveness: WorkerLiveness, interval: float = 
                     "re-acquiring it (in-flight work is not affected)"
                 )
             try:
-                acquired = await asyncio.to_thread(liveness.acquire)
+                acquired = await run_blocking(liveness.acquire)
             except Exception as e:
                 acquired = False
                 logger.error(f"Worker {worker.worker_id} liveness lock failed: {e}")

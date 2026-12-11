@@ -1255,7 +1255,10 @@ class ConsensusWorker:
             # stale-claim recovery would then reset it at the cost of one of
             # its recovery cycles. Any other cancellation keeps the old
             # behavior, so a transaction that cancels itself is still capped.
-            if self._is_stopping() and not protected_appeal_work:
+            # A snapshot restore releasing in-flight work is the same kind of
+            # interruption: if the restore then aborts, the transaction must
+            # be retryable at once without spending a recovery cycle.
+            if (self._is_stopping() or self.is_releasing) and not protected_appeal_work:
                 transaction_reset = self._requeue_interrupted_transaction(tx_hash)
             raise
         except Exception as e:

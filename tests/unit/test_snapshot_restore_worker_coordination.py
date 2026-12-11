@@ -49,6 +49,9 @@ async def test_release_in_flight_cancels_task_and_releases_its_claim():
             await asyncio.Event().wait()  # simulate a long consensus round
 
     with (
+        patch.object(
+            worker, "_requeue_interrupted_transaction", return_value=True
+        ) as requeue,
         patch.object(worker, "release_transaction") as release_transaction,
         patch.object(worker, "release_all_claims", return_value=0) as release_all,
     ):
@@ -61,8 +64,10 @@ async def test_release_in_flight_cancels_task_and_releases_its_claim():
 
     assert task.cancelled()
     assert worker._active_tasks == set()
-    release_transaction.assert_called_once()
-    assert release_transaction.call_args.args[1] == "0xtx"
+    # Released on purpose, so the transaction is requeued (no recovery cycle
+    # spent if the restore aborts) rather than merely unclaimed.
+    requeue.assert_called_once_with("0xtx")
+    release_transaction.assert_not_called()
     release_all.assert_called_once()
     assert worker.current_transactions == {}
     assert worker._generic_error_retries == {}
@@ -671,6 +676,51 @@ async def test_maintain_liveness_reacquires_without_touching_in_flight_work():
         assert liveness.conn is not None
     finally:
         running.cancel()
+
+
+@pytest.mark.asyncio
+async def test_liveness_shutdown_waits_for_an_acquisition_in_progress():
+    """Cancelling the monitor while a blocking acquire() runs must not return
+    until that thread is done, so closing the liveness object afterwards cannot
+    leave a freshly acquired connection open."""
+    worker = _make_worker()
+    in_acquire = threading.Event()
+    release_acquire = threading.Event()
+
+    class SlowLiveness:
+        conn = None
+        closed_with_conn = []
+
+        def held(self):
+            return True
+
+        def acquire(self):
+            in_acquire.set()
+            release_acquire.wait(5)
+            self.conn = object()
+            return True
+
+        def close(self):
+            self.closed_with_conn.append(self.conn)
+            self.conn = None
+
+    liveness = SlowLiveness()
+    monitor = asyncio.create_task(
+        worker_control.maintain_liveness(worker, liveness, interval=0)
+    )
+    await asyncio.to_thread(in_acquire.wait, 5)
+
+    monitor.cancel()
+    await asyncio.sleep(0.05)
+    assert not monitor.done()  # still waiting for the thread
+
+    release_acquire.set()
+    with pytest.raises(asyncio.CancelledError):
+        await monitor
+    assert liveness.conn is not None  # acquisition finished before we returned
+
+    await asyncio.to_thread(liveness.close)
+    assert liveness.conn is None
 
 
 @pytest.mark.asyncio

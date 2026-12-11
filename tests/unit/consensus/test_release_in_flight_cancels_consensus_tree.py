@@ -77,11 +77,14 @@ def _make_worker(recorder: _Recorder):
         worker_id="test-worker",
     )
 
-    def release_transaction(_session, tx_hash):
+    def requeue_interrupted(tx_hash):
+        # A release is a deliberate interruption: the claim is given up by
+        # requeueing the transaction.
         recorder.events.append(f"release:{tx_hash}")
         recorder.released = True
+        return True
 
-    worker.release_transaction = release_transaction
+    worker._requeue_interrupted_transaction = requeue_interrupted
     worker.release_all_claims = MagicMock(return_value=0)
     return worker
 
