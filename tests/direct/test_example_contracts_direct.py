@@ -4,6 +4,7 @@ Validates that example contracts deploy and execute correctly without
 needing validators or external services.
 """
 
+import json
 from pathlib import Path
 
 EXAMPLES_DIR = Path(__file__).resolve().parents[2] / "examples" / "contracts"
@@ -113,9 +114,9 @@ class TestLlmErc20:
             '{"transaction_success": true, "transaction_error": "n/a", "note": "ok", '
             '"updated_balances": {"'
             + alice_hex.upper().replace("0X", "0x")
-            + '": 900.0, "'
+            + '": 900, "'
             + bob_hex.upper().replace("0X", "0x")
-            + '": "100"}}'
+            + '": 100}}'
         )
 
         for answer in (compact, reformatted, noisy):
@@ -126,6 +127,69 @@ class TestLlmErc20:
 
         assert len(compared) == 3
         assert compared[0] == compared[1] == compared[2]
+
+    def test_strict_eq_input_rejects_or_distinguishes_bad_results(
+        self, direct_vm, direct_deploy, direct_alice, direct_bob
+    ):
+        """Canonicalisation must not coerce malformed values, and materially
+        different valid results must not compare equal (DEVOPS-134)."""
+        from unittest import mock
+
+        import pytest
+
+        direct_vm.sender = direct_alice
+        alice_hex = _addr_hex(direct_alice)
+        bob_hex = _addr_hex(direct_bob)
+        contract = direct_deploy(str(EXAMPLES_DIR / "llm_erc20.py"), 1000)
+        import genlayer as gl
+
+        def answer(success, alice, bob):
+            return json.dumps(
+                {
+                    "transaction_success": success,
+                    "transaction_error": "",
+                    "updated_balances": {alice_hex: alice, bob_hex: bob},
+                }
+            )
+
+        compared = []
+
+        def capture_strict_eq(fn):
+            value = fn()
+            compared.append(value)
+            return value
+
+        def run(text):
+            with mock.patch.object(
+                gl.nondet, "exec_prompt", return_value=text
+            ), mock.patch.object(gl.eq_principle, "strict_eq", capture_strict_eq):
+                contract.transfer(100, bob_hex)
+
+        # Malformed or ambiguous values are rejected, not coerced.
+        for bad in (
+            answer("true", 900, 100),
+            answer(1, 900, 100),
+            answer(True, 900.0, 100),
+            answer(True, "900", 100),
+            answer(True, True, 100),
+            answer(True, -1, 100),
+            answer(True, 900, None),
+        ):
+            with pytest.raises(Exception):
+                run(bad)
+        assert compared == []
+
+        # Exact integers survive, including ones a float would round.
+        big = 2**60 + 1
+        run(answer(True, big, 100))
+        assert json.loads(compared[-1])["updated_balances"][alice_hex] == big
+
+        # Materially different valid results never compare equal.
+        compared.clear()
+        run(answer(True, 900, 100))
+        run(answer(True, 901, 99))
+        run(answer(False, 900, 100))
+        assert len(set(compared)) == 3
 
 
 class TestPayableEscrow:

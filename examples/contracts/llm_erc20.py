@@ -59,16 +59,20 @@ The total sum of all balances should remain the same before and after the transa
                 .replace("```json", "")
                 .replace("```", "")
             )
-            # strict_eq compares bytes: keep only the parsed fields the contract uses
+            # strict_eq compares bytes: keep only the fields the contract uses,
+            # in a canonical form, and reject anything that is not exactly typed
             parsed = json.loads(raw)
+            success = parsed["transaction_success"]
+            balances = parsed["updated_balances"]
+            if not isinstance(success, bool) or not isinstance(balances, dict):
+                raise ValueError("malformed transfer result")
+            canonical = {}
+            for k, v in balances.items():
+                if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+                    raise ValueError("balance must be a non-negative integer")
+                canonical[Address(k).as_hex] = v
             return json.dumps(
-                {
-                    "transaction_success": bool(parsed["transaction_success"]),
-                    "updated_balances": {
-                        Address(k).as_hex: int(v)
-                        for k, v in parsed["updated_balances"].items()
-                    },
-                },
+                {"transaction_success": success, "updated_balances": canonical},
                 sort_keys=True,
             )
 
