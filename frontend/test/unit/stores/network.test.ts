@@ -37,6 +37,7 @@ describe('useNetworkStore', () => {
     expect(store.availableNetworks.map((network) => network.name)).toEqual([
       'studionet',
       'testnetBradbury',
+      'testnetClarke',
     ]);
     expect(
       store.availableNetworks.find((network) => network.name === 'studionet'),
@@ -75,6 +76,53 @@ describe('useNetworkStore', () => {
     expect(store.transactionRpcUrl).toBe(
       'https://rpc.testnet-chain.genlayer.com',
     );
+  });
+
+  it('offers Bradbury and Clarke next to the Studio network', () => {
+    const store = useNetworkStore();
+
+    expect(store.availableNetworks.map((n) => n.name)).toEqual([
+      'localnet',
+      'testnetBradbury',
+      'testnetClarke',
+    ]);
+  });
+
+  it('sends Clarke GenLayer RPC calls to its node and uses the Clarke contracts', () => {
+    const store = useNetworkStore();
+    store.setCurrentNetwork('testnetClarke');
+
+    expect(store.rpcUrl).toBe('https://rpc.clarke.genlayer.com');
+    expect(store.transactionRpcUrl).toBe(
+      'https://rpc.testnet-chain.genlayer.com',
+    );
+    expect(store.chain.consensusMainContract?.address).toBe(
+      '0xa44222E0beDaB12329557499ae6E555b1c9D02ee',
+    );
+  });
+
+  it('lets the deployment override the Clarke node RPC', () => {
+    window.__RUNTIME_CONFIG__ = {
+      VITE_CLARKE_NODE_RPC_URL: 'https://clarke-node.example.com',
+    };
+
+    const store = useNetworkStore();
+    store.setCurrentNetwork('testnetClarke');
+
+    expect(store.rpcUrl).toBe('https://clarke-node.example.com');
+  });
+
+  it('tells Clarke records apart from Bradbury ones on the shared chain', () => {
+    const store = useNetworkStore();
+
+    store.setCurrentNetwork('testnetBradbury');
+    const bradbury = store.recordScope;
+    store.setCurrentNetwork('testnetClarke');
+    const clarke = store.recordScope;
+
+    expect(clarke.chainId).toBe(bradbury.chainId);
+    expect(bradbury.network).toBeUndefined();
+    expect(clarke.network).toBe('testnetClarke');
   });
 
   it('sends Studio transactions through the Studio RPC', () => {
