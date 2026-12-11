@@ -182,7 +182,11 @@ class TestLlmErc20:
         # Exact integers survive, including ones a float would round.
         big = 2**60 + 1
         run(answer(True, big, 100))
-        assert json.loads(compared[-1])["updated_balances"][alice_hex] == big
+        balances = {
+            k.lower(): v
+            for k, v in json.loads(compared[-1])["updated_balances"].items()
+        }
+        assert balances[alice_hex] == big
 
         # Materially different valid results never compare equal.
         compared.clear()
