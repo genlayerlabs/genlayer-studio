@@ -238,18 +238,28 @@ class TestLlmErc20:
             }
         )
 
-        direct_vm.mock_llm(".", compact)
+        # fenced: the mock auto-parses bare JSON into a dict
+        direct_vm.mock_llm(r".*", "```json\n" + compact + "\n```")
         contract.transfer(100, bob_hex)
         assert contract.get_balance_of(alice_hex) == 900
         assert contract.get_balance_of(bob_hex) == 100
 
-        direct_vm.clear_mocks()
-        direct_vm.mock_llm(".", reformatted)
-        assert direct_vm.run_validator() is True
+        import genlayer as gl
+        from unittest import mock
 
-        direct_vm.clear_mocks()
-        direct_vm.mock_llm(".", different)
-        assert direct_vm.run_validator() is False
+        def run_in_process(fn):
+            # direct mode has no sandbox; run the validator's fn in-process.
+            # The strict_eq comparison itself is the SDK's, unmodified.
+            return gl.vm.Return(calldata=fn())
+
+        with mock.patch.object(gl.vm, "spawn_sandbox", run_in_process):
+            direct_vm.clear_mocks()
+            direct_vm.mock_llm(r".*", reformatted)
+            assert direct_vm.run_validator() is True
+
+            direct_vm.clear_mocks()
+            direct_vm.mock_llm(r".*", "```json\n" + different + "\n```")
+            assert direct_vm.run_validator() is False
 
 
 class TestPayableEscrow:
