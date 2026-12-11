@@ -1,32 +1,72 @@
 import type { ContractFile, DeployedContract, TransactionItem } from '@/types';
 import { type PiniaPluginContext } from 'pinia';
 import { useDb, useFileName } from '@/hooks';
+import {
+  isRecordInScope,
+  useNetworkStore,
+  type RecordScope,
+} from '@/stores/network';
 import { toRaw } from 'vue';
 
 const ENABLE_LOGS = false;
 const db = useDb();
 const { cleanupFileName } = useFileName();
 
+// IndexedDB cannot clone Vue proxies, at any depth.
+function toPlain<T>(value: T): T {
+  const raw = toRaw(value);
+  if (Array.isArray(raw)) {
+    return raw.map(toPlain) as T;
+  }
+  if (raw !== null && typeof raw === 'object') {
+    const proto = Object.getPrototypeOf(raw);
+    if (proto === Object.prototype || proto === null) {
+      return Object.fromEntries(
+        Object.entries(raw).map(([key, item]) => [key, toPlain(item)]),
+      ) as T;
+    }
+  }
+  return raw;
+}
+
+// Rows saved without a chain belong to whichever network is asking.
+const deployedContractsInScope = (contractId: string, scope: RecordScope) =>
+  db.deployedContracts
+    .where('contractId')
+    .equals(contractId)
+    .filter((row) => isRecordInScope(row, scope));
+
 /**
  * Upserts a deployed contract into the database.
  *
  * @param {DeployedContract} contract - The contract to upsert.
+ * @param {RecordScope} scope - The network the contract was deployed on.
  * @return {Promise<void>} A Promise that resolves once the contract is upserted.
  */
 const upsertDeployedContract = async (
   contract: DeployedContract,
+  scope: RecordScope,
 ): Promise<void> => {
-  const existingContract = await db.deployedContracts
-    .where('contractId')
-    .equals(contract.contractId)
-    .first();
-  if (existingContract) {
-    await db.deployedContracts
-      .where('contractId')
-      .equals(contract.contractId)
-      .modify(contract);
+  const record = toPlain({ ...contract, ...scope });
+  const existing = deployedContractsInScope(contract.contractId, scope);
+  const sameKey = await db.deployedContracts.get([
+    contract.contractId,
+    contract.address,
+  ]);
+  if (sameKey && !isRecordInScope(sameKey, scope)) {
+    // The key has no network, so one row without a chain serves every network.
+    await existing.delete();
+    await db.deployedContracts.put({
+      ...record,
+      chainId: undefined,
+      network: undefined,
+    });
+    return;
+  }
+  if ((await existing.count()) > 0) {
+    await existing.modify(record);
   } else {
-    await db.deployedContracts.add(contract);
+    await db.deployedContracts.add(record);
   }
 };
 
@@ -96,7 +136,15 @@ export function persistStorePlugin(context: PiniaPluginContext): void {
             );
             break;
           case 'addDeployedContract':
-            await upsertDeployedContract(args[0] as DeployedContract);
+            {
+              const contract = args[0] as DeployedContract;
+              await upsertDeployedContract(
+                contract,
+                contract.chainId === undefined
+                  ? useNetworkStore().recordScope
+                  : { chainId: contract.chainId, network: contract.network },
+              );
+            }
             break;
           case 'setCurrentContractId':
             localStorage.setItem(
@@ -106,10 +154,10 @@ export function persistStorePlugin(context: PiniaPluginContext): void {
             break;
 
           case 'removeDeployedContract':
-            await db.deployedContracts
-              .where('contractId')
-              .equals(args[0] as string)
-              .delete();
+            await deployedContractsInScope(
+              args[0] as string,
+              useNetworkStore().recordScope,
+            ).delete();
             break;
           default:
             break;
@@ -139,8 +187,10 @@ export function persistStorePlugin(context: PiniaPluginContext): void {
         switch (name) {
           case 'addTransaction':
             await db.transactions.add(
-              transactions.find((t) => t.hash === (args[0] as any).hash) ??
-                args[0],
+              toPlain(
+                transactions.find((t) => t.hash === (args[0] as any).hash) ??
+                  args[0],
+              ),
             );
             break;
           case 'removeTransaction':
@@ -158,7 +208,7 @@ export function persistStorePlugin(context: PiniaPluginContext): void {
                   .where('hash')
                   .equals(transaction.hash)
                   .modify({
-                    data: transaction.data,
+                    data: toPlain(transaction.data),
                     statusName: transaction.statusName,
                     addedAt: transaction.addedAt,
                   });
