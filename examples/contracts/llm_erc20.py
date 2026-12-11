@@ -54,10 +54,26 @@ The balance of the receiver should have increased by the amount sent.
 The total sum of all balances should remain the same before and after the transaction"""
 
         def get_transfer_result() -> str:
-            return (
+            raw = (
                 gl.nondet.exec_prompt(prompt_input + task)
                 .replace("```json", "")
                 .replace("```", "")
+            )
+            # strict_eq compares bytes: keep only the fields the contract uses,
+            # in a canonical form, and reject anything that is not exactly typed
+            parsed = json.loads(raw)
+            success = parsed["transaction_success"]
+            balances = parsed["updated_balances"]
+            if not isinstance(success, bool) or not isinstance(balances, dict):
+                raise ValueError("malformed transfer result")
+            canonical = {}
+            for k, v in balances.items():
+                if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+                    raise ValueError("balance must be a non-negative integer")
+                canonical[Address(k).as_hex] = v
+            return json.dumps(
+                {"transaction_success": success, "updated_balances": canonical},
+                sort_keys=True,
             )
 
         final_result = gl.eq_principle.strict_eq(get_transfer_result)
