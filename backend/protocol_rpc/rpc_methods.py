@@ -799,6 +799,53 @@ def dev_get_pool_status(
 # ---------------------------------------------------------------------------
 
 
+@rpc.method("admin_setContractStorageLimit", log_policy=LogPolicy.sensitive())
+def rpc_admin_set_contract_storage_limit(
+    address: str,
+    daily_bytes_limit: int | None = None,
+    description: str = None,
+    admin_key: str = None,
+    session: Session = Depends(get_db_session),
+) -> dict:
+    return impl.admin_set_contract_storage_limit(
+        session=session,
+        address=address,
+        daily_bytes_limit=daily_bytes_limit,
+        description=description,
+        admin_key=admin_key,
+    )
+
+
+@rpc.method("admin_removeContractStorageLimit", log_policy=LogPolicy.sensitive())
+def rpc_admin_remove_contract_storage_limit(
+    address: str,
+    admin_key: str = None,
+    session: Session = Depends(get_db_session),
+) -> dict:
+    return impl.admin_remove_contract_storage_limit(
+        session=session, address=address, admin_key=admin_key
+    )
+
+
+@rpc.method("admin_listContractStorageLimits", log_policy=LogPolicy.sensitive())
+def rpc_admin_list_contract_storage_limits(
+    admin_key: str = None,
+    session: Session = Depends(get_db_session),
+) -> list[dict]:
+    return impl.admin_list_contract_storage_limits(session=session, admin_key=admin_key)
+
+
+@rpc.method("admin_getContractStorageQuota", log_policy=LogPolicy.sensitive())
+def rpc_admin_get_contract_storage_quota(
+    address: str,
+    admin_key: str = None,
+    session: Session = Depends(get_db_session),
+) -> dict:
+    return impl.admin_get_contract_storage_quota(
+        session=session, address=address, admin_key=admin_key
+    )
+
+
 @rpc.method("admin_createTier", log_policy=LogPolicy.sensitive())
 def rpc_admin_create_tier(
     name: str,
