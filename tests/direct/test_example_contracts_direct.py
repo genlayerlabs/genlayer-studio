@@ -195,6 +195,62 @@ class TestLlmErc20:
         run(answer(False, 900, 100))
         assert len(set(compared)) == 3
 
+    def test_validator_replay_accepts_equivalent_serialisation(
+        self, direct_vm, direct_deploy, direct_alice, direct_bob
+    ):
+        """Run the real strict_eq: the leader's transfer is accepted and a
+        validator that sees the same result serialised differently agrees,
+        while a materially different result is rejected (DEVOPS-134).
+
+        Direct mode records the leader/validator pair of each
+        gl.vm.run_nondet call; run_validator() replays the validator side
+        against the current LLM mocks.
+        """
+        direct_vm.sender = direct_alice
+        alice_hex = _addr_hex(direct_alice)
+        bob_hex = _addr_hex(direct_bob)
+        contract = direct_deploy(str(EXAMPLES_DIR / "llm_erc20.py"), 1000)
+
+        compact = json.dumps(
+            {
+                "transaction_success": True,
+                "transaction_error": "",
+                "updated_balances": {alice_hex: 900, bob_hex: 100},
+            }
+        )
+        reformatted = (
+            "```json\n"
+            + json.dumps(
+                {
+                    "updated_balances": {bob_hex: 100, alice_hex: 900},
+                    "transaction_success": True,
+                    "transaction_error": "",
+                },
+                indent=2,
+            )
+            + "\n```"
+        )
+        different = json.dumps(
+            {
+                "transaction_success": True,
+                "transaction_error": "",
+                "updated_balances": {alice_hex: 899, bob_hex: 101},
+            }
+        )
+
+        direct_vm.mock_llm(".", compact)
+        contract.transfer(100, bob_hex)
+        assert contract.get_balance_of(alice_hex) == 900
+        assert contract.get_balance_of(bob_hex) == 100
+
+        direct_vm.clear_mocks()
+        direct_vm.mock_llm(".", reformatted)
+        assert direct_vm.run_validator() is True
+
+        direct_vm.clear_mocks()
+        direct_vm.mock_llm(".", different)
+        assert direct_vm.run_validator() is False
+
 
 class TestPayableEscrow:
     def test_deploy(self, direct_vm, direct_deploy, direct_alice):
