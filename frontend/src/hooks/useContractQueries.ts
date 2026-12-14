@@ -222,6 +222,12 @@ export function useContractQueries() {
     () => networkStore.rpcUrl,
     () => {
       studioFeeConfig.value = null;
+      // The schema query key has no network in it, so a result (or an error,
+      // as the query does not retry) from the previous network would otherwise
+      // stay cached for this contract after switching networks.
+      queryClient.invalidateQueries({
+        queryKey: ['schema', contract.value?.id],
+      });
     },
   );
 
