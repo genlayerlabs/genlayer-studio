@@ -2146,7 +2146,8 @@ async def health_consensus(
 
 @health_router.get("/metrics")
 async def metrics():
-    """Return worker metrics for autoscaling in Prometheus format."""
+    """Return worker demand and process-local RPC load in Prometheus format."""
+    from backend.protocol_rpc import admission_metrics
     from fastapi.responses import Response
     from prometheus_client import (
         CollectorRegistry,
@@ -2195,6 +2196,7 @@ async def metrics():
 
         # Create a fresh registry for each request to avoid duplicate metrics
         registry = CollectorRegistry()
+        admission_metrics.register(registry)
         occupied_contracts = Gauge(
             "genlayer_occupied_contracts",
             "Contracts with an in-flight transaction (worker actively processing)",
