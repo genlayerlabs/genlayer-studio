@@ -777,6 +777,11 @@ class TerminalSnapshotPruner:
     def _cutoff(self) -> datetime:
         return datetime.now(timezone.utc) - timedelta(hours=self.config.retention_hours)
 
+    # Candidates are taken newest-first. Snapshots of contracts whose state
+    # grows get bigger with every transaction, so the newest eligible rows
+    # free the most space; oldest-first let a backlog of large recent
+    # snapshots fill studio-dev's disk while the pruner cleared months-old,
+    # small ones. DESC still walks the (created_at, hash) candidate index.
     def _fetch_candidates(self, session: Session) -> list[SnapshotCandidate]:
         rows = (
             session.execute(
@@ -792,7 +797,7 @@ class TerminalSnapshotPruner:
                     WHERE contract_snapshot IS NOT NULL
                       AND status IN ('FINALIZED', 'CANCELED')
                       AND created_at < :cutoff
-                    ORDER BY created_at ASC, hash ASC
+                    ORDER BY created_at DESC, hash DESC
                     LIMIT :batch_size
                     FOR UPDATE SKIP LOCKED
                     """
@@ -832,7 +837,7 @@ class TerminalSnapshotPruner:
                         WHERE contract_snapshot IS NOT NULL
                           AND status IN ('FINALIZED', 'CANCELED')
                           AND created_at < :cutoff
-                        ORDER BY created_at ASC, hash ASC
+                        ORDER BY created_at DESC, hash DESC
                         LIMIT :candidate_scan_limit
                         FOR UPDATE SKIP LOCKED
                     ),
@@ -848,7 +853,7 @@ class TerminalSnapshotPruner:
                               WHERE archives.tx_hash = candidate_rows.hash
                                 AND archives.archive_status IN ('archived', 'pruned')
                           )
-                        ORDER BY created_at ASC, hash ASC
+                        ORDER BY created_at DESC, hash DESC
                         LIMIT :batch_size
                     )
                     SELECT
@@ -859,7 +864,7 @@ class TerminalSnapshotPruner:
                         transactions.contract_snapshot::text AS snapshot_json
                     FROM selected_rows
                     JOIN transactions ON transactions.hash = selected_rows.hash
-                    ORDER BY selected_rows.created_at ASC, selected_rows.hash ASC
+                    ORDER BY selected_rows.created_at DESC, selected_rows.hash DESC
                     """
                 ),
                 {
