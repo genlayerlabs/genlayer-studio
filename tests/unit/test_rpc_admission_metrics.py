@@ -1,4 +1,4 @@
-"""Exercise the real admission context and scrape handler with a stub DB."""
+"""Exercise the real admission context and scrape handlers with a stub DB."""
 
 import asyncio
 from contextlib import AsyncExitStack
@@ -21,8 +21,8 @@ def database(monkeypatch):
     return conn
 
 
-async def scrape():
-    response = await health.metrics()
+async def scrape(handler=health.rpc_metrics):
+    response = await handler()
     assert response.status_code == 200
     samples = [
         sample
@@ -34,11 +34,17 @@ async def scrape():
 
 
 @pytest.mark.asyncio
-async def test_scrape_preserves_worker_metrics_and_counts_only_full_slots(database):
+async def test_worker_metrics_stay_on_the_database_endpoint(database):
+    assert await scrape(health.metrics) == {
+        "genlayer_needed_workers": 4,
+        "genlayer_occupied_contracts": 2,
+        "genlayer_runnable_contracts": 1,
+    }
+
+
+@pytest.mark.asyncio
+async def test_scrape_counts_only_full_slots():
     initial = await scrape()
-    assert initial["genlayer_needed_workers"] == 4
-    assert initial["genlayer_occupied_contracts"] == 2
-    assert initial["genlayer_runnable_contracts"] == 1
     assert initial["genlayer_rpc_genvm_capacity"] == endpoints._GENVM_CONCURRENCY
     assert initial["genlayer_rpc_genvm_in_flight"] == 0
     before = initial["genlayer_rpc_genvm_rejected_total"]
@@ -65,7 +71,7 @@ async def test_scrape_preserves_worker_metrics_and_counts_only_full_slots(databa
 
 
 @pytest.mark.asyncio
-async def test_cancellation_and_execution_error_release_slots(database):
+async def test_cancellation_and_execution_error_release_slots():
     before = await scrape()
     entered = asyncio.Event()
 
@@ -89,8 +95,11 @@ async def test_cancellation_and_execution_error_release_slots(database):
 
 
 @pytest.mark.asyncio
-async def test_failed_scrape_does_not_report_idle_capacity(database):
+async def test_slot_metrics_survive_a_database_failure(database):
     database.execute.side_effect = RuntimeError("DB unavailable")
-    response = await health.metrics()
-    assert response.status_code == 500
-    assert b"genlayer_rpc_genvm_in_flight" not in response.body
+    assert (await health.metrics()).status_code == 500
+
+    database.execute.reset_mock()
+    async with endpoints._admit_genvm_call("gen_call", None):
+        assert (await scrape())["genlayer_rpc_genvm_in_flight"] == 1
+    database.execute.assert_not_called()

@@ -2144,10 +2144,32 @@ async def health_consensus(
         return {"status": "error", "error": str(e)}
 
 
+@health_router.get("/metrics/rpc")
+async def rpc_metrics():
+    """Return process-local GenVM slot usage in Prometheus format.
+
+    Kept apart from /metrics, whose database query can fail or time out, so RPC
+    scaling keeps its signal while the database is slow or unavailable.
+    """
+    from backend.protocol_rpc import admission_metrics
+    from fastapi.responses import Response
+    from prometheus_client import (
+        CollectorRegistry,
+        generate_latest,
+        CONTENT_TYPE_LATEST,
+    )
+
+    registry = CollectorRegistry()
+    admission_metrics.register(registry)
+    return Response(
+        content=generate_latest(registry),
+        media_type=CONTENT_TYPE_LATEST,
+    )
+
+
 @health_router.get("/metrics")
 async def metrics():
-    """Return worker demand and process-local RPC load in Prometheus format."""
-    from backend.protocol_rpc import admission_metrics
+    """Return worker metrics for autoscaling in Prometheus format."""
     from fastapi.responses import Response
     from prometheus_client import (
         CollectorRegistry,
@@ -2196,7 +2218,6 @@ async def metrics():
 
         # Create a fresh registry for each request to avoid duplicate metrics
         registry = CollectorRegistry()
-        admission_metrics.register(registry)
         occupied_contracts = Gauge(
             "genlayer_occupied_contracts",
             "Contracts with an in-flight transaction (worker actively processing)",
