@@ -237,11 +237,8 @@ def test_archive_verify_prune_phases_preserve_read_through(engine, tmp_path):
         read_session.close()
 
 
-def test_pruner_takes_newest_eligible_snapshot_first(engine, tmp_path):
-    SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
-    ages_in_days = [5, 2, 3]
+def _insert_finalized_snapshots(SessionLocal, ages_in_days):
     hashes = {age: f"0x{uuid.uuid4().hex}{uuid.uuid4().hex}" for age in ages_in_days}
-
     setup_session = SessionLocal()
     try:
         tp = TransactionsProcessor(setup_session)
@@ -272,6 +269,12 @@ def test_pruner_takes_newest_eligible_snapshot_first(engine, tmp_path):
         setup_session.commit()
     finally:
         setup_session.close()
+    return hashes
+
+
+def test_pruner_takes_newest_eligible_snapshot_first(engine, tmp_path):
+    SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+    hashes = _insert_finalized_snapshots(SessionLocal, [5, 2, 3])
 
     config = TerminalSnapshotPrunerConfig(
         enabled=True,
@@ -301,3 +304,24 @@ def test_pruner_takes_newest_eligible_snapshot_first(engine, tmp_path):
         assert remaining == {hashes[5], hashes[3]}
     finally:
         read_session.close()
+
+
+def test_archive_phase_skips_archived_rows_beyond_scan_window(engine, tmp_path):
+    # Archived rows keep their hot snapshot until the prune phase runs. A
+    # bounded scan that filtered them out afterwards returned zero candidates
+    # once batch_size * 5 rows were archived, ending the CLI drain early.
+    SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+    hashes = _insert_finalized_snapshots(SessionLocal, range(2, 9))
+
+    config = TerminalSnapshotPrunerConfig(
+        enabled=True,
+        archive_backend="file",
+        file_dir=str(tmp_path),
+        retention_hours=24,
+        batch_size=1,
+    )
+    pruner = TerminalSnapshotPruner(SessionLocal, config)
+
+    archived = [pruner.archive_once().archived for _ in hashes]
+    assert archived == [1] * len(hashes)
+    assert pruner.archive_once().candidates == 0
