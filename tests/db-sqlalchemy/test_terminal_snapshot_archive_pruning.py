@@ -235,3 +235,69 @@ def test_archive_verify_prune_phases_preserve_read_through(engine, tmp_path):
         assert tx["contract_snapshot"] == snapshot
     finally:
         read_session.close()
+
+
+def test_pruner_takes_newest_eligible_snapshot_first(engine, tmp_path):
+    SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+    ages_in_days = [5, 2, 3]
+    hashes = {age: f"0x{uuid.uuid4().hex}{uuid.uuid4().hex}" for age in ages_in_days}
+
+    setup_session = SessionLocal()
+    try:
+        tp = TransactionsProcessor(setup_session)
+        for nonce, (age, tx_hash) in enumerate(hashes.items()):
+            tp.insert_transaction(
+                from_address="0x9F0e84243496AcFB3Cd99D02eA59673c05901501",
+                to_address="0xAcec3A6d871C25F591aBd4fC24054e524BBbF794",
+                data={"key": "value"},
+                value=1.0,
+                type=1,
+                nonce=nonce,
+                leader_only=True,
+                config_rotation_rounds=3,
+                transaction_hash=tx_hash,
+            )
+            tp.set_transaction_contract_snapshot(tx_hash, {"state": {"age": age}})
+            setup_session.execute(
+                text(
+                    """
+                    UPDATE transactions
+                    SET status = 'FINALIZED'::transaction_status,
+                        created_at = CURRENT_TIMESTAMP - make_interval(days => :age)
+                    WHERE hash = :hash
+                    """
+                ),
+                {"hash": tx_hash, "age": age},
+            )
+        setup_session.commit()
+    finally:
+        setup_session.close()
+
+    config = TerminalSnapshotPrunerConfig(
+        enabled=True,
+        archive_backend="file",
+        file_dir=str(tmp_path),
+        retention_hours=24,
+        batch_size=1,
+    )
+    result = TerminalSnapshotPruner(SessionLocal, config).prune_once()
+
+    assert result.pruned == 1
+
+    read_session = SessionLocal()
+    try:
+        remaining = {
+            row.hash
+            for row in read_session.execute(
+                text(
+                    """
+                    SELECT hash FROM transactions
+                    WHERE hash = ANY(:hashes) AND contract_snapshot IS NOT NULL
+                    """
+                ),
+                {"hashes": list(hashes.values())},
+            )
+        }
+        assert remaining == {hashes[5], hashes[3]}
+    finally:
+        read_session.close()
