@@ -1615,6 +1615,24 @@ async def health_check() -> Union[dict, JSONResponse]:
     Returns cached health check results from background task.
     Fast response (~1ms) while still providing meaningful health status.
     """
+    if os.getenv("VITE_IS_HOSTED", "").lower() in {
+        "true",
+        "1",
+        "yes",
+        "on",
+    } or os.getenv("ADMIN_API_KEY"):
+        unhealthy = (
+            not _health_cache.genvm_healthy
+            or _genvm_consecutive_failures >= _genvm_failure_unhealthy_threshold
+        )
+        return JSONResponse(
+            status_code=503 if unhealthy else 200,
+            content={
+                "status": "unhealthy" if unhealthy else _health_cache.status,
+                "timestamp": time.time(),
+            },
+        )
+
     # Check if GenVM is unhealthy - return 503 to trigger restart
     if not _health_cache.genvm_healthy:
         return JSONResponse(
@@ -1820,15 +1838,10 @@ async def health_database() -> Dict[str, Any]:
             "active_sessions": status.get("active_sessions", 0),
             "connection_pool": pool_status,
             "query_time_ms": query_time_ms,
-            "database_url": (
-                db_manager.engine.url.render_as_string(hide_password=True)
-                if hasattr(db_manager, "engine")
-                else "unknown"
-            ),
         }
-    except Exception as e:
+    except Exception:
         logger.exception("Database health check failed")
-        return {"status": "error", "error": str(e)}
+        return {"status": "error"}
 
 
 @health_router.get("/health/ratelimit")
@@ -1838,29 +1851,24 @@ async def health_ratelimit() -> Dict[str, Any]:
         _address_request_log,
         _RATE_LIMIT_WINDOW,
         _RATE_LIMIT_MAX,
-        _genvm_semaphore,
+        _genvm_admission_semaphore,
         _GENVM_CONCURRENCY,
     )
     import time as _time
 
     now = _time.monotonic()
     cutoff = now - _RATE_LIMIT_WINDOW
-    addresses = {}
-    for addr, timestamps in _address_request_log.items():
-        recent = [t for t in timestamps if t > cutoff]
-        if recent:
-            addresses[addr] = {
-                "requests_in_window": len(recent),
-                "limit": _RATE_LIMIT_MAX,
-                "oldest_in_window_age_s": round(now - min(recent), 1),
-            }
+    active = {
+        address
+        for address, times in _address_request_log.items()
+        if times and times[-1] > cutoff
+    }
     return {
         "window_seconds": _RATE_LIMIT_WINDOW,
         "max_per_window": _RATE_LIMIT_MAX,
         "genvm_concurrency_limit": _GENVM_CONCURRENCY,
-        "genvm_semaphore_available": _genvm_semaphore._value,  # noqa: SLF001
-        "active_addresses": len(addresses),
-        "addresses": addresses,
+        "genvm_semaphore_available": _genvm_admission_semaphore._value,
+        "active_addresses": len(active),
     }
 
 

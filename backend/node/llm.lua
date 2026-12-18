@@ -378,8 +378,6 @@ local function just_in_backend(ctx, args, mapped_prompt)
 		causes = {"NO_PROVIDER_FOR_PROMPT"},
 		fatal = true,
 		ctx = {
-			prompt = mapped_prompt,
-			host_data = ctx.host_data,
 			primary_model = primary_model,
 			primary_error = primary_error,
 			fallback_model = fallback_model,

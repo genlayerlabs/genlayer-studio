@@ -432,10 +432,56 @@ _MODULE_MAP = {
 _CHECK_INSTALL_TIMEOUT_SECONDS = 300
 
 
+def _genvm_environment() -> dict[str, str] | None:
+    """Keep application and infrastructure secrets out of hosted subprocesses."""
+    from backend.node.create_nodes.providers import (
+        caller_providers_restricted,
+        get_default_providers,
+    )
+
+    if not caller_providers_restricted():
+        return None
+    allowed = {
+        "PATH",
+        "HOME",
+        "LANG",
+        "TZ",
+        "TMPDIR",
+        "LD_LIBRARY_PATH",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "RUST_LOG",
+        "RUST_BACKTRACE",
+        "WEBDRIVERHOST",
+        "WEBDRIVERPORT",
+        "UNHARDCODED_API_KEY",
+        "GENVMROOT",
+        "GENVM_CACHE_DIR",
+        "GENVM_DEBUG_MODE",
+        "GENVM_WEB_DEBUG",
+        "GENVM_LLM_DEBUG",
+        "GENVM_TAG",
+        "GENVM_REF",
+        "GENVM_EXECUTOR_VERSION_NAME",
+        "GENVM_WEBDRIVER_TOKEN",
+    }
+    allowed.update(
+        p.plugin_config.get("api_key_env_var") for p in get_default_providers()
+    )
+    # Operator escape hatch for deployment-specific variables.
+    allowed.update(
+        name.strip()
+        for name in os.getenv("GENVM_ENV_PASSTHROUGH", "").split(",")
+        if name.strip()
+    )
+    return {k: v for k, v in os.environ.items() if k in allowed}
+
+
 async def _check_genvm_install(genvm_root: Path) -> None:
     """Validate Studio's schedule against the installed GenVM before serving it."""
     proc = await asyncio.subprocess.create_subprocess_exec(
         *chainforks.check_install_argv(genvm_root),
+        env=_genvm_environment(),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
@@ -512,6 +558,7 @@ class Manager:
             "3999",
             "--die-with-parent",
             *chainforks.manager_args(),
+            env=_genvm_environment(),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=stream_target,
             stderr=stream_target,
