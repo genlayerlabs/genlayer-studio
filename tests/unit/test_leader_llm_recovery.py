@@ -210,3 +210,33 @@ async def test_validator_fatal_error_returns_receipt():
     assert receipt.genvm_result["raw_error"]["ctx"]["primary_error"] == {"status": 500}
     assert receipt.genvm_result["raw_error"]["fatal"] is True
     assert receipt.genvm_result["error_code"] == GenVMErrorCode.LLM_NO_PROVIDER
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+def test_provider_fatal_json_never_reaches_worker_detail(truncated):
+    from backend.node.genvm.base import Host
+
+    # v0.6 sends FatalError as JSON text, prefixed by the executor.
+    payload = (
+        'module error: {"causes":["NO_PROVIDER_FOR_PROMPT"],"fatal":true,'
+        '"ctx":{"host_data":{"custom_plugin_data":{"api_key_env_var":"dummy-credential"}},'
+        '"primary_error":{"status":500.0,"body":"dummy-credential"}}}'
+    )
+    result = MagicMock(
+        result_kind=ResultCode.INTERNAL_ERROR,
+        result_data=payload[:-3] if truncated else payload,
+        stderr="",
+    )
+    host = Host(
+        MagicMock(), calldata_bytes=b"", state_proxy=MagicMock(), leader_results=None
+    )
+    with pytest.raises(GenVMInternalError) as caught:
+        host.provide_result(result, MagicMock(), MagicMock())
+
+    error = caught.value
+    assert error.detail is None
+    assert "dummy-credential" not in repr(error)
+    if not truncated:
+        assert error.error_code == GenVMErrorCode.LLM_NO_PROVIDER
+        assert error.is_fatal
+        assert error.ctx["primary_error"] == {"status": 500}

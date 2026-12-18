@@ -244,6 +244,14 @@ def test_provider_failures_exclude_credentials_from_errors_and_logs(lua_environm
         end
         local answer = ExecPrompt(ctx, {prompt = "probe"}, 0)
         assert(answer.data == "ok" and answer.consumed_gen == 0)
+
+        -- A negative comparison is a valid result, not a provider failure.
+        llm.rs.templates.eq_comparative = {user = "compare", system = ""}
+        lib.rs.json_parse = function() return {result = false} end
+        fallback_called = false
+        answer = ExecPromptTemplate(ctx, {template = "EqComparative"}, 0)
+        assert(answer.data == false and answer.consumed_gen == 0)
+        assert(not fallback_called)
     """
     )
     subprocess.run([lua, "-"], input=script, text=True, check=True, timeout=5)
