@@ -53,6 +53,7 @@ from .origin.host_fns import ResultCode
 from .origin import logger as genvm_logger
 from .origin.leader_public_data import LeaderPublicData
 from backend.protocol_rpc.ghost_factory import GhostFactoryConfig
+from backend.protocol_rpc.redaction import sanitize_genvm_error
 from .error_codes import (
     extract_error_code,
     extract_error_code_from_timeout,
@@ -108,6 +109,9 @@ class ExecutionError:
     error_code: str | None = None  # Standardized error code (e.g., LLM_RATE_LIMITED)
     raw_error: dict | None = None  # Full Lua error structure (causes, fatal, ctx)
     description: str | None = None
+
+    def __post_init__(self):
+        self.raw_error = sanitize_genvm_error(self.raw_error)
 
     def __repr__(self):
         data = {"kind": self.kind.name, "message": self.message}
@@ -591,7 +595,7 @@ class Host(genvmhost.IHost):
             pass
 
             error_ctx = None
-            error_str = str(res.result_data)
+            error_str = str(sanitize_genvm_error(res.result_data))
 
             # Try to extract structured data if result_data is a dict
             if isinstance(res.result_data, dict):
@@ -622,8 +626,8 @@ class Host(genvmhost.IHost):
                 error_code=error_code,
                 causes=causes,
                 is_fatal=is_fatal,
-                ctx=error_ctx,
-                detail=error_str[:1000],
+                ctx=sanitize_genvm_error(error_ctx),
+                detail=None if "NO_PROVIDER_FOR_PROMPT" in causes else error_str[:1000],
             )
         else:
             raise Exception(f"invalid result {res.result_kind}")

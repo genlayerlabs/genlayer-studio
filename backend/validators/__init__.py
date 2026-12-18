@@ -6,7 +6,6 @@ import contextlib
 import dataclasses
 import hashlib
 import json
-import os
 import random
 
 from copy import deepcopy
@@ -268,25 +267,6 @@ class Manager:
                 host_data["mock_web_response"] = val.llmprovider.plugin_config[
                     "mock_web_response"
                 ]
-            if val.llmprovider.plugin == "custom":
-                plugin_config = {
-                    str(k): str(v) for k, v in val.llmprovider.plugin_config.items()
-                }
-                plugin_config["api_key_env_var"] = str(
-                    os.getenv(val.llmprovider.plugin_config["api_key_env_var"])
-                )
-
-                host_data["custom_plugin_data"] = {
-                    "model": str(val.llmprovider.model),
-                    "config": {
-                        str(k): str(v) if isinstance(v, (int, float, bool)) else v
-                        for k, v in val.llmprovider.config.items()
-                    },
-                    "plugin_config": plugin_config,
-                }
-                val.llmprovider.plugin = (
-                    "openai-compatible"  # so genvm thinks it is an implemented plugin
-                )
             if has_multiple_validators:
                 fallback_validator = select_random_different_validator(val, validators)
                 if fallback_validator:
@@ -343,18 +323,26 @@ class Manager:
     async def _change_providers_from_snapshot_locked(self, snap: Snapshot):
         new_providers: dict[str, LLMConfig] = {}
 
+        custom_providers = {}
         for i in snap.nodes:
             key_env = i.validator.llmprovider.plugin_config["api_key_env_var"]
 
-            logger.info(
-                f"Configuring validator {i.validator.llmprovider} with LLM provider:"
-            )
+            provider_id = f"node-{i.validator.address}"
+            plugin = i.validator.llmprovider.plugin
+            if plugin == "custom":
+                # GenVM logs the provider table. Keep custom request credentials
+                # in module-level metadata, separate from models and host data.
+                custom_providers[provider_id] = {
+                    "url": i.validator.llmprovider.plugin_config["api_url"],
+                    "key": f"${{ENV[{key_env}]}}",
+                }
+                plugin = "openai-compatible"
 
             use_max_completion_tokens = i.validator.llmprovider.config.get(
                 "use_max_completion_tokens", False
             )
 
-            new_providers[f"node-{i.validator.address}"] = {
+            new_providers[provider_id] = {
                 "models": {
                     i.validator.llmprovider.model: {
                         "supports_json": True,
@@ -366,7 +354,7 @@ class Manager:
                 },
                 "enabled": True,
                 "host": i.validator.llmprovider.plugin_config["api_url"],
-                "provider": i.validator.llmprovider.plugin,
+                "provider": plugin,
                 "key": f"${{ENV[{key_env}]}}",
             }
 
@@ -379,6 +367,11 @@ class Manager:
             await self.genvm_manager.stop_module("llm")
             new_llm_config = deepcopy(self.genvm_manager.llm_config_base)
             new_llm_config["backends"] = new_providers
+            if custom_providers:
+                new_llm_config["meta"] = {
+                    **(new_llm_config.get("meta") or {}),
+                    "custom_providers": custom_providers,
+                }
             await self.genvm_manager.start_module(
                 "llm", new_llm_config, {"allow_empty_backends": True}
             )

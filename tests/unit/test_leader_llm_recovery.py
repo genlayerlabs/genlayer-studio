@@ -35,7 +35,7 @@ def _make_snapshot() -> ContractSnapshot:
 
 
 def _make_fatal_error_result(
-    error_code=GenVMErrorCode.LLM_NO_PROVIDER, fatal=True
+    error_code=GenVMErrorCode.LLM_NO_PROVIDER, fatal=True, ctx=None
 ) -> ExecutionResult:
     """Create an ExecutionResult that simulates a fatal infrastructure failure."""
     return ExecutionResult(
@@ -46,7 +46,7 @@ def _make_fatal_error_result(
             raw_error={
                 "causes": ["NO_PROVIDER_FOR_PROMPT"],
                 "fatal": fatal,
-                "ctx": {"primary_model": "gpt-4", "fallback_model": None},
+                "ctx": ctx or {"primary_model": "gpt-4", "fallback_model": None},
             },
         ),
         eq_outputs={},
@@ -182,7 +182,17 @@ async def test_validator_fatal_error_returns_receipt():
     )
 
     node = _make_node(ExecutionMode.VALIDATOR, leader_receipt=leader_receipt)
-    error_result = _make_fatal_error_result(fatal=True)
+    node.validator.llmprovider.plugin = "custom"
+    error_result = _make_fatal_error_result(
+        ctx={
+            "host_data": {
+                "custom_plugin_data": {
+                    "plugin_config": {"api_key_env_var": "dummy-credential"}
+                }
+            },
+            "primary_error": {"status": 500, "body": "dummy-credential"},
+        }
+    )
     error_result.state = MagicMock()
     error_result.state.snapshot.states = {"accepted": {}}
 
@@ -196,5 +206,7 @@ async def test_validator_fatal_error_returns_receipt():
     # _set_vote sees a mismatch → DETERMINISTIC_VIOLATION
     # Consensus layer will check raw_error["fatal"] for replacement
     assert receipt.vote == Vote.DETERMINISTIC_VIOLATION
+    assert "dummy-credential" not in repr(receipt.to_dict())
+    assert receipt.genvm_result["raw_error"]["ctx"]["primary_error"] == {"status": 500}
     assert receipt.genvm_result["raw_error"]["fatal"] is True
     assert receipt.genvm_result["error_code"] == GenVMErrorCode.LLM_NO_PROVIDER

@@ -191,3 +191,59 @@ def test_mock_keys_are_literal_substrings(
         text=True,
         timeout=5,
     )
+
+
+def test_provider_failures_exclude_credentials_from_errors_and_logs(lua_environment):
+    lua, tmp_path = lua_environment
+    script = (
+        f"package.path = [[{tmp_path}/?.lua;]] .. package.path\n"
+        + """
+        dofile("backend/node/llm.lua")
+        local llm = require("lib-llm")
+        local lib = require("lib-genvm")
+        local secret = "dummy-credential"
+        local function check_safe(value)
+          if type(value) == "table" then
+            for _, item in pairs(value) do check_safe(item) end
+          else
+            assert(not string.find(tostring(value), secret, 1, true))
+          end
+        end
+        lib.log = check_safe
+        lib.rs.user_error = function(err) error(err, 0) end
+        llm.providers.fallback = llm.providers["provider-1"]
+        llm.rs.meta = {custom_providers = {
+          ["provider-1"] = {url = "https://example.test/infer", key = secret}
+        }}
+        local authenticated, fallback_called
+        lib.rs.request = function(_, request)
+          authenticated = request.headers.Authorization == "Bearer " .. secret
+            and request.url == "https://example.test/infer"
+          return {status = 500, body = {error = secret}}
+        end
+        llm.rs.exec_prompt_in_provider = function()
+          fallback_called = true
+          error(secret, 0)
+        end
+        local ctx = {host_data = {studio_llm_id = "provider-1",
+          fallback_llm_id = "fallback", unrelated = secret}}
+        local ok, err = pcall(ExecPrompt, ctx, {prompt = "probe"}, 0)
+        assert(authenticated and fallback_called)
+        assert(not ok and err.fatal and err.causes[1] == "NO_PROVIDER_FOR_PROMPT")
+        assert(err.ctx.primary_error.status == 500)
+        assert(err.ctx.fallback_error.provider == "fallback")
+        check_safe(err)
+
+        lib.rs.request = function() error(secret, 0) end
+        ok, err = pcall(ExecPrompt, ctx, {prompt = "probe"}, 0)
+        assert(not ok and err.causes[1] == "NO_PROVIDER_FOR_PROMPT")
+        check_safe(err)
+
+        lib.rs.request = function()
+          return {status = 200, body = {choices = {{message = {content = "ok"}}}}}
+        end
+        local answer = ExecPrompt(ctx, {prompt = "probe"}, 0)
+        assert(answer.data == "ok" and answer.consumed_gen == 0)
+    """
+    )
+    subprocess.run([lua, "-"], input=script, text=True, check=True, timeout=5)
