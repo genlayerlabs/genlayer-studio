@@ -1584,28 +1584,17 @@ class ConsensusWorker:
                     # Handle virtual validators for simulation
                     for validator in transaction.sim_config.validators:
                         from backend.node.create_nodes.providers import (
-                            get_default_provider_for,
-                            validate_provider,
+                            provider_for_sim_validator,
                         )
-                        from backend.domain.types import LLMProvider, Validator
+                        from backend.domain.types import Validator
 
-                        provider = validator.provider
-                        model = validator.model
-                        config = validator.config
-                        plugin = validator.plugin
-                        plugin_config = validator.plugin_config
-
-                        if config is None or plugin is None or plugin_config is None:
-                            llm_provider = get_default_provider_for(provider, model)
-                        else:
-                            llm_provider = LLMProvider(
-                                provider=provider,
-                                model=model,
-                                config=config,
-                                plugin=plugin,
-                                plugin_config=plugin_config,
-                            )
-                            validate_provider(llm_provider)
+                        llm_provider = provider_for_sim_validator(
+                            validator.provider,
+                            validator.model,
+                            validator.config,
+                            validator.plugin,
+                            validator.plugin_config,
+                        )
 
                         account = accounts_manager_factory(session).create_new_account()
                         virtual_validators.append(

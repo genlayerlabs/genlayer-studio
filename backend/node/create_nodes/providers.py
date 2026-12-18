@@ -123,6 +123,95 @@ def get_default_provider_for(provider: str, model: str) -> LLMProvider:
     return matches[0]
 
 
+_SIM_MOCK_KEYS = {"mock_response", "mock_web_response"}
+_SIM_PLUGIN_CONFIG_KEYS = {"api_url", "api_key_env_var", *_SIM_MOCK_KEYS}
+
+
+def caller_providers_restricted() -> bool:
+    return os.getenv("VITE_IS_HOSTED") == "true" or bool(os.getenv("ADMIN_API_KEY"))
+
+
+def _reject_templates(value, where: str) -> None:
+    # genvm-manager expands `${...}` in every string of the LLM module config,
+    # `${ENV[NAME]}` included
+    if isinstance(value, str):
+        if "${" in value:
+            raise ValueError(f"{where} must not contain '${{'")
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            _reject_templates(k, where)
+            _reject_templates(v, where)
+    elif isinstance(value, list):
+        for v in value:
+            _reject_templates(v, where)
+
+
+def provider_for_sim_validator(
+    provider: str | None,
+    model: str | None,
+    config: dict | None,
+    plugin: str | None,
+    plugin_config: dict | None,
+) -> LLMProvider:
+    """
+    Resolve the LLM provider of a request-defined (sim_config) validator
+
+    On a shared deployment the endpoint and the API key variable always come from the
+    registered provider: the backend resolves that variable and sends it to that endpoint
+    """
+    for name, value in (("config", config), ("plugin_config", plugin_config)):
+        if value is not None and not isinstance(value, dict):
+            raise ValueError(f"{name} must be an object")
+    for name, value in (("provider", provider), ("model", model), ("plugin", plugin)):
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"{name} must be a string")
+        _reject_templates(value, name)
+    _reject_templates(config, "config")
+    _reject_templates(
+        {k: v for k, v in (plugin_config or {}).items() if k not in _SIM_MOCK_KEYS},
+        "plugin_config",
+    )
+    if not caller_providers_restricted():
+        if config is None or plugin is None or plugin_config is None:
+            return get_default_provider_for(provider, model)
+        llm_provider = LLMProvider(
+            provider=provider,
+            model=model,
+            config=config,
+            plugin=plugin,
+            plugin_config=plugin_config,
+        )
+        validate_provider(llm_provider)
+        return llm_provider
+
+    registered = get_default_provider_for(provider, model)
+    if plugin is not None and plugin != registered.plugin:
+        raise ValueError(
+            f"Plugin {plugin!r} is not registered for {provider} and {model}"
+        )
+    plugin_config = plugin_config or {}
+    unknown = set(plugin_config) - _SIM_PLUGIN_CONFIG_KEYS
+    if unknown:
+        raise ValueError(f"Unsupported plugin_config keys: {sorted(unknown)}")
+    for key in ("api_url", "api_key_env_var"):
+        if key in plugin_config and plugin_config[key] != registered.plugin_config.get(
+            key
+        ):
+            raise ValueError(
+                f"plugin_config.{key} does not match the registered provider"
+            )
+
+    llm_provider = LLMProvider(
+        provider=registered.provider,
+        model=registered.model,
+        config=dict(registered.config if config is None else config),
+        plugin=registered.plugin,
+        plugin_config={**registered.plugin_config, **plugin_config},
+    )
+    validate_provider(llm_provider)
+    return llm_provider
+
+
 # TODO: We could merge part of this logic of getting the available providers by loading the plugins. The plugins could have methods like `is_available` and `get_available_models` that would simplify this logic.
 def create_random_providers(amount: int) -> list[LLMProvider]:
     """
