@@ -4000,6 +4000,136 @@ def dev_get_pool_status(sqlalchemy_db) -> dict:
     }
 
 
+####### ADMIN CONTRACT STORAGE QUOTA ENDPOINTS #######
+
+
+def _normalize_contract_address(address: str) -> str:
+    try:
+        return eth_utils.to_checksum_address(address)
+    except Exception:
+        raise InvalidAddressError(address, f"Invalid contract address: {address}")
+
+
+def _storage_override_dict(row) -> dict:
+    return {
+        "address": row.address,
+        "daily_bytes_limit": row.daily_bytes_limit,
+        "unlimited": row.daily_bytes_limit is None,
+        "description": row.description,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+@require_admin_access
+def admin_set_contract_storage_limit(
+    session: Session,
+    address: str,
+    daily_bytes_limit: int | None = None,
+    description: str = None,
+    admin_key: str = None,
+) -> dict:
+    """Override the daily snapshot-byte budget for one contract.
+
+    ``daily_bytes_limit`` None exempts the contract from the quota.
+    """
+    from backend.database_handler.models import ContractStorageQuotaOverride
+
+    if daily_bytes_limit is not None:
+        if (
+            isinstance(daily_bytes_limit, bool)
+            or not isinstance(daily_bytes_limit, int)
+            or daily_bytes_limit <= 0
+        ):
+            raise JSONRPCError(
+                code=-32602,
+                message="daily_bytes_limit must be a positive integer or null",
+            )
+    address = _normalize_contract_address(address)
+
+    row = session.get(ContractStorageQuotaOverride, address)
+    if row is None:
+        row = ContractStorageQuotaOverride(
+            address=address,
+            daily_bytes_limit=daily_bytes_limit,
+            description=description,
+        )
+        session.add(row)
+    else:
+        row.daily_bytes_limit = daily_bytes_limit
+        if description is not None:
+            row.description = description
+    session.flush()
+    session.refresh(row)
+    return _storage_override_dict(row)
+
+
+@require_admin_access
+def admin_remove_contract_storage_limit(
+    session: Session,
+    address: str,
+    admin_key: str = None,
+) -> dict:
+    """Delete a contract's override so the global budget applies again."""
+    from backend.database_handler.models import ContractStorageQuotaOverride
+
+    address = _normalize_contract_address(address)
+    row = session.get(ContractStorageQuotaOverride, address)
+    if row is None:
+        raise NotFoundError(
+            message=f"No storage limit override for contract {address}",
+            data={"address": address},
+        )
+    session.delete(row)
+    session.flush()
+    return {"address": address, "removed": True}
+
+
+@require_admin_access
+def admin_list_contract_storage_limits(
+    session: Session,
+    admin_key: str = None,
+) -> list[dict]:
+    from backend.database_handler.models import ContractStorageQuotaOverride
+
+    rows = (
+        session.query(ContractStorageQuotaOverride)
+        .order_by(ContractStorageQuotaOverride.address)
+        .all()
+    )
+    return [_storage_override_dict(row) for row in rows]
+
+
+@require_admin_access
+def admin_get_contract_storage_quota(
+    session: Session,
+    address: str,
+    admin_key: str = None,
+) -> dict:
+    """Show the budget that applies to a contract today and how much is used."""
+    from backend.protocol_rpc.contract_storage_quota import (
+        contract_override,
+        daily_byte_limit,
+        effective_daily_byte_limit,
+        live_state_column_size,
+        used_today,
+    )
+
+    address = _normalize_contract_address(address)
+    has_override, override_limit = contract_override(session, address)
+    limit, _ = effective_daily_byte_limit(session, address)
+    return {
+        "address": address,
+        "global_daily_bytes_limit": daily_byte_limit(),
+        "has_override": has_override,
+        "override_daily_bytes_limit": override_limit,
+        "effective_daily_bytes_limit": limit,
+        "enforced": limit is not None,
+        "used_today_bytes": used_today(address),
+        "live_state_bytes": live_state_column_size(session, address),
+    }
+
+
 ####### ADMIN API KEY RATE LIMITING ENDPOINTS #######
 
 

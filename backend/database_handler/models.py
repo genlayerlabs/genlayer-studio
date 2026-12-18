@@ -380,6 +380,38 @@ class ApiTier(Base):
     )
 
 
+class ContractStorageQuotaOverride(Base):
+    """Per-contract override of MAX_CONTRACT_SNAPSHOT_BYTES_PER_DAY.
+
+    A row replaces the global daily snapshot-byte budget for one contract.
+    ``daily_bytes_limit`` NULL means the contract is exempt from the quota.
+    """
+
+    __tablename__ = "contract_storage_quota_overrides"
+    __table_args__ = (
+        PrimaryKeyConstraint("address", name="contract_storage_quota_overrides_pkey"),
+        CheckConstraint(
+            "daily_bytes_limit IS NULL OR daily_bytes_limit > 0",
+            name="check_daily_bytes_limit_positive",
+        ),
+    )
+
+    address: Mapped[str] = mapped_column(String(255), primary_key=True)
+    daily_bytes_limit: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    description: Mapped[Optional[str]] = mapped_column(
+        String(255), nullable=True, default=None
+    )
+    created_at: Mapped[Optional[datetime.datetime]] = mapped_column(
+        DateTime(True), server_default=func.current_timestamp(), init=False
+    )
+    updated_at: Mapped[Optional[datetime.datetime]] = mapped_column(
+        DateTime(True),
+        server_default=func.current_timestamp(),
+        onupdate=func.current_timestamp(),
+        init=False,
+    )
+
+
 class ApiKey(Base):
     __tablename__ = "api_keys"
     __table_args__ = (
