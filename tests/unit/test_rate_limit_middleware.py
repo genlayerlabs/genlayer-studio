@@ -399,7 +399,10 @@ class TestMiddlewareRateLimiting:
         )
 
     @pytest.mark.asyncio
-    async def test_uses_forwarded_client_ip_from_trusted_proxy(self):
+    async def test_uses_forwarded_client_ip_from_trusted_proxy(self, monkeypatch):
+        monkeypatch.setenv(
+            "RATE_LIMIT_TRUSTED_PROXIES", "127.0.0.1/32,10.0.0.0/8,172.16.0.0/12"
+        )
         limiter = AsyncMock()
         limiter.enabled = True
         limiter.check_rate_limit = AsyncMock(return_value=None)
@@ -437,7 +440,10 @@ class TestMiddlewareRateLimiting:
         )
 
     @pytest.mark.asyncio
-    async def test_uses_first_forwarded_ip_when_all_hops_are_trusted(self):
+    async def test_uses_first_forwarded_ip_when_all_hops_are_trusted(self, monkeypatch):
+        monkeypatch.setenv(
+            "RATE_LIMIT_TRUSTED_PROXIES", "127.0.0.1/32,10.0.0.0/8,172.16.0.0/12"
+        )
         limiter = AsyncMock()
         limiter.enabled = True
         limiter.check_rate_limit = AsyncMock(return_value=None)
@@ -922,3 +928,29 @@ class TestV123MethodClassification:
         await middleware.dispatch(request, _make_call_next())
 
         assert limiter.check_rate_limit.call_args.kwargs["is_cheap_read"] is False
+
+
+@pytest.mark.asyncio
+async def test_batch_cost_and_ipv6_network():
+    req = _make_request(
+        body=_rpc_body("ping", "eth_call", "ping"), client_host="2001:db8::123"
+    )
+    limiter = AsyncMock(enabled=True)
+    limiter.check_rate_limit.return_value = None
+    req.app.state.rate_limiter = limiter
+    await RateLimitMiddleware(app=MagicMock()).dispatch(req, _make_call_next())
+    limiter.check_rate_limit.assert_awaited_once_with(
+        None, "2001:db8::/64", is_cheap_read=False, cost=3
+    )
+
+
+@pytest.mark.asyncio
+async def test_hosted_limiter_outage_rejects_explorer(monkeypatch):
+    monkeypatch.setenv("VITE_IS_HOSTED", "true")
+    req = _make_request(path="/api/explorer/stats", method="GET")
+    req.app.state.rate_limiter = AsyncMock(enabled=True)
+    req.app.state.rate_limiter.check_rate_limit.side_effect = ConnectionError()
+    handler = _make_call_next()
+    res = await RateLimitMiddleware(app=MagicMock()).dispatch(req, handler)
+    assert res.status_code == 503
+    handler.assert_not_called()

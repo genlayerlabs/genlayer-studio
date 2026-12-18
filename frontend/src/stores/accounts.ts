@@ -1,3 +1,4 @@
+import { initialAccounts, saveAccounts } from '@/utils/accountVault';
 import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import type { Address } from '@/types';
@@ -32,21 +33,8 @@ export const useAccountsStore = defineStore('accountsStore', () => {
   webSocketClient.off('connect', resubscribeOnConnect);
   webSocketClient.on('connect', resubscribeOnConnect);
 
-  // Migrate from old storage to new storage
-  const storedKeys = localStorage.getItem('accountsStore.privateKeys');
-  if (storedKeys) {
-    const privateKeys = storedKeys.split(',') as Address[];
-    accounts.value = privateKeys.map(createAccount);
-    localStorage.removeItem('accountsStore.privateKeys');
-    localStorage.removeItem('accountsStore.currentPrivateKey');
-    localStorage.removeItem('accountsStore.accounts');
-    _initAccountsLocalStorage();
-  }
-
-  // Initialize accounts from localStorage
-  const storedAccounts: AccountInfo[] = JSON.parse(
-    localStorage.getItem('accountsStore.accounts') || '[]',
-  );
+  const saved = initialAccounts();
+  const storedAccounts: AccountInfo[] = saved?.accounts ?? [];
 
   // Migrate 'metamask' type to 'external'
   const migratedAccounts = storedAccounts.map((acc) => ({
@@ -59,14 +47,11 @@ export const useAccountsStore = defineStore('accountsStore', () => {
 
   if (migratedAccounts.length === 0) {
     generateNewAccount();
-    _initAccountsLocalStorage();
+    void saveAccounts(accounts.value, selectedAccount.value);
   } else {
     accounts.value = migratedAccounts;
 
-    // Initialize selected account from localStorage
-    const storedSelectedAccount: AccountInfo | null = JSON.parse(
-      localStorage.getItem('accountsStore.currentAccount') || 'null',
-    );
+    const storedSelectedAccount = saved?.selected;
     const migratedSelected = storedSelectedAccount
       ? {
           ...storedSelectedAccount,
@@ -78,17 +63,6 @@ export const useAccountsStore = defineStore('accountsStore', () => {
       : null;
     setCurrentAccount(
       migratedSelected ? migratedSelected : (accounts.value[0] ?? null),
-    );
-  }
-
-  function _initAccountsLocalStorage() {
-    localStorage.setItem(
-      'accountsStore.accounts',
-      JSON.stringify(accounts.value),
-    );
-    localStorage.setItem(
-      'accountsStore.currentAccount',
-      JSON.stringify(accounts.value[0]),
     );
   }
 

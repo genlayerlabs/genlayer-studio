@@ -6,12 +6,16 @@ import contextlib
 import dataclasses
 import hashlib
 import json
-import os
 import random
 
 from copy import deepcopy
 
 import backend.database_handler.validators_registry as vr
+from backend.node.create_nodes.providers import (
+    caller_providers_restricted,
+    validate_hosted_binding,
+)
+from backend.protocol_rpc.exceptions import InvalidParams
 from sqlalchemy.orm import Session
 
 import backend.domain.types as domain
@@ -268,25 +272,21 @@ class Manager:
                 host_data["mock_web_response"] = val.llmprovider.plugin_config[
                     "mock_web_response"
                 ]
+            if caller_providers_restricted():
+                validate_hosted_binding(val.llmprovider)
             if val.llmprovider.plugin == "custom":
-                plugin_config = {
-                    str(k): str(v) for k, v in val.llmprovider.plugin_config.items()
-                }
-                plugin_config["api_key_env_var"] = str(
-                    os.getenv(val.llmprovider.plugin_config["api_key_env_var"])
-                )
-
+                # Only local installations support custom backends. The bearer
+                # token belongs to the module, never to a transaction's host data.
                 host_data["custom_plugin_data"] = {
-                    "model": str(val.llmprovider.model),
+                    "model": val.llmprovider.model,
                     "config": {
                         str(k): str(v) if isinstance(v, (int, float, bool)) else v
                         for k, v in val.llmprovider.config.items()
                     },
-                    "plugin_config": plugin_config,
+                    "plugin_config": {
+                        "api_url": val.llmprovider.plugin_config["api_url"]
+                    },
                 }
-                val.llmprovider.plugin = (
-                    "openai-compatible"  # so genvm thinks it is an implemented plugin
-                )
             if has_multiple_validators:
                 fallback_validator = select_random_different_validator(val, validators)
                 if fallback_validator:
@@ -323,18 +323,54 @@ class Manager:
 
     @contextlib.asynccontextmanager
     async def temporal_snapshot(self, validators: list[domain.Validator]):
-        # Capture original snapshot while holding lock to avoid race condition
+        if caller_providers_restricted():
+            # Select already loaded backends in a request-private snapshot.
+            # No module restart, registry mutation or additional provider.
+            async with self.snapshot() as active:
+                selected = []
+                for requested in validators:
+                    spec = requested.llmprovider
+                    node = next(
+                        (
+                            n
+                            for n in active.nodes
+                            if n.validator.llmprovider.provider == spec.provider
+                            and n.validator.llmprovider.model == spec.model
+                        ),
+                        None,
+                    )
+                    if node is None or (
+                        spec.config and spec.config != node.validator.llmprovider.config
+                    ):
+                        raise InvalidParams(
+                            message="Select an active model with server settings"
+                        )
+                    item = deepcopy(node)
+                    for key in ("mock_response", "mock_web_response"):
+                        if key in spec.plugin_config:
+                            item.genvm_host_data[key] = deepcopy(
+                                spec.plugin_config[key]
+                            )
+                    selected.append(item)
+                yield Snapshot(selected)
+            return
+
+        # Local custom backends still need a temporary module. Serialize
+        # changes, execution and restoration, including on cancellation.
         async with self._restart_llm_lock:
-            original_snapshot = deepcopy(self._cached_snapshot)
-
-        temp_snapshot = await self._get_snap_from_validators(validators)
-        await self._change_providers_from_snapshot(temp_snapshot)
-
-        try:
-            yield deepcopy(temp_snapshot)
-        finally:
-            if original_snapshot is not None:
-                await self._change_providers_from_snapshot(original_snapshot)
+            original = self._cached_snapshot
+            temp = await self._get_snap_from_validators(validators)
+            try:
+                await self._change_providers_from_snapshot_locked(temp)
+                yield deepcopy(temp)
+            finally:
+                if original is not None:
+                    try:
+                        await self._change_providers_from_snapshot_locked(original)
+                    except BaseException:
+                        self._cached_snapshot = None
+                        self._cached_registry_fingerprint = None
+                        raise
 
     async def _change_providers_from_snapshot(self, snap: Snapshot):
         async with self._restart_llm_lock:
@@ -346,9 +382,10 @@ class Manager:
         for i in snap.nodes:
             key_env = i.validator.llmprovider.plugin_config["api_key_env_var"]
 
-            logger.info(
-                f"Configuring validator {i.validator.llmprovider} with LLM provider:"
-            )
+            custom = i.validator.llmprovider.plugin == "custom"
+            meta = {"config": i.validator.llmprovider.config}
+            if custom:
+                meta["custom_key"] = f"${{ENV[{key_env}]}}"
 
             use_max_completion_tokens = i.validator.llmprovider.config.get(
                 "use_max_completion_tokens", False
@@ -358,15 +395,15 @@ class Manager:
                 "models": {
                     i.validator.llmprovider.model: {
                         "supports_json": True,
-                        "meta": {
-                            "config": i.validator.llmprovider.config,
-                        },
+                        "meta": meta,
                         "use_max_completion_tokens": use_max_completion_tokens,
                     }
                 },
                 "enabled": True,
                 "host": i.validator.llmprovider.plugin_config["api_url"],
-                "provider": i.validator.llmprovider.plugin,
+                "provider": (
+                    "openai-compatible" if custom else i.validator.llmprovider.plugin
+                ),
                 "key": f"${{ENV[{key_env}]}}",
             }
 

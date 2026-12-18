@@ -13,9 +13,9 @@ RUN for i in 1 2 3 4 5; do \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
-COPY backend/requirements.txt backend/requirements.txt
+COPY backend/requirements-runtime.txt backend/requirements-runtime.txt
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --cache-dir=/root/.cache/pip -r backend/requirements.txt
+    pip install --cache-dir=/root/.cache/pip -r backend/requirements-runtime.txt
 
 COPY backend $path/backend
 

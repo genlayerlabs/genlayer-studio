@@ -570,7 +570,11 @@ class Host(genvmhost.IHost):
                 # Extract standardized error code from Lua error structure
                 error_code = extract_error_code(result_decoded, res.stderr)
                 # Preserve raw error structure (causes, fatal, ctx) excluding message
-                raw_error = {k: v for k, v in result_decoded.items() if k != "message"}
+                from backend.protocol_rpc.redaction import sanitize_rpc_private_keys
+
+                raw_error = sanitize_rpc_private_keys(
+                    {k: v for k, v in result_decoded.items() if k != "message"}
+                )
 
                 result = ExecutionError(
                     result_decoded["message"],

@@ -218,10 +218,11 @@ def test_sim_validator_rejects_templates_unrestricted(monkeypatch, override):
 
 
 @pytest.mark.parametrize("restricted", _RESTRICTED_ENVS, indirect=True)
-def test_sim_validator_allows_templates_in_mocks(restricted):
+@pytest.mark.parametrize("field", ["mock_response", "mock_web_response"])
+def test_sim_validator_allows_templates_in_mocks(restricted, field):
     mock = {"nondet_exec_prompt": {"a": "${not expanded}"}}
-    resolved = _resolve({**_REGISTERED, "plugin_config": {"mock_response": mock}})
-    assert resolved.plugin_config["mock_response"] == mock
+    resolved = _resolve({**_REGISTERED, "plugin_config": {field: mock}})
+    assert resolved.plugin_config[field] == mock
 
 
 @pytest.mark.parametrize("restricted", _RESTRICTED_ENVS, indirect=True)
@@ -239,7 +240,7 @@ def test_sim_validator_rejects_wrong_types(restricted, override):
 
 
 @pytest.mark.parametrize("restricted", _RESTRICTED_ENVS, indirect=True)
-def test_sim_validator_unknown_model_keeps_template_binding(restricted):
+def test_sim_validator_unknown_model_rejected(restricted):
     with pytest.raises(ValueError):
         _resolve(
             {
@@ -248,9 +249,8 @@ def test_sim_validator_unknown_model_keeps_template_binding(restricted):
                 "plugin_config": {"api_url": "https://canary.example/"},
             }
         )
-    resolved = _resolve({"provider": "openai", "model": "not-a-registered-model"})
-    assert resolved.model == "not-a-registered-model"
-    assert resolved.plugin_config["api_url"] == "https://api.openai.com"
+    with pytest.raises(ValueError, match="not registered"):
+        _resolve({"provider": "openai", "model": "not-a-registered-model"})
 
 
 @pytest.mark.parametrize("restricted", _RESTRICTED_ENVS, indirect=True)

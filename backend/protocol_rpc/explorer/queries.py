@@ -94,12 +94,12 @@ def _serialize_validator(v: Validators) -> dict:
     return {
         "id": v.id,
         "stake": v.stake,
-        "config": v.config,
+        "config": {},
         "address": v.address,
         "provider": v.provider,
         "model": v.model,
         "plugin": v.plugin,
-        "plugin_config": v.plugin_config,
+        "plugin_config": {},
         "created_at": v.created_at.isoformat() if v.created_at else None,
     }
 
@@ -109,9 +109,9 @@ def _serialize_provider(p: LLMProviderDBModel) -> dict:
         "id": p.id,
         "provider": p.provider,
         "model": p.model,
-        "config": p.config,
+        "config": {},
         "plugin": p.plugin,
-        "plugin_config": p.plugin_config,
+        "plugin_config": {},
         "is_default": p.is_default,
         "created_at": p.created_at.isoformat() if p.created_at else None,
         "updated_at": p.updated_at.isoformat() if p.updated_at else None,

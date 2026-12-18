@@ -65,19 +65,58 @@ def _scrub(node: Any) -> Any:
     if isinstance(node, str):
         return redact_api_keys(node)
     if isinstance(node, dict):
-        return {k: _scrub(v) for k, v in node.items()}
+        return {
+            k: (
+                "[REDACTED]"
+                if str(k).lower().replace("-", "_")
+                in {
+                    "admin_key",
+                    "api_key",
+                    "x_api_key",
+                    "private_key",
+                    "password",
+                    "authorization",
+                    "cookie",
+                    "cookies",
+                    "query_string",
+                    "headers",
+                    "host_data",
+                    "custom_plugin_data",
+                    "params",
+                    "vars",
+                }
+                else _scrub(v)
+            )
+            for k, v in node.items()
+        }
     if isinstance(node, list):
         return [_scrub(v) for v in node]
     return node
 
 
 def scrub_sentry_event(event: dict, _hint: Optional[dict] = None) -> dict:
-    """before_send / before_send_transaction hook.
-
-    Sentry is configured with send_default_pii=True and full trace sampling, so
-    the request URL reaches it on every transaction, not just on errors. Scrub
-    the whole event rather than known fields — the URL is echoed into
-    `request.url`, the transaction name, breadcrumbs and span descriptions, and
-    missing one of those defeats the point.
-    """
+    """Drop request bodies and identity before scrubbing errors and traces."""
+    event = event.copy()
+    event.pop("user", None)
+    if isinstance(event.get("request"), dict):
+        event["request"] = {
+            k: v for k, v in event["request"].items() if k in ("method", "url")
+        }
+        if isinstance(event["request"].get("url"), str):
+            event["request"]["url"] = event["request"]["url"].partition("?")[0]
     return _scrub(event)
+
+
+def init_sentry(dsn: str) -> None:
+    import sentry_sdk
+
+    sentry_sdk.init(
+        dsn=dsn,
+        before_send=scrub_sentry_event,
+        before_send_transaction=scrub_sentry_event,
+        send_default_pii=False,
+        max_request_body_size="never",
+        include_local_variables=False,
+        traces_sample_rate=0.05,
+        profile_session_sample_rate=0.0,
+    )

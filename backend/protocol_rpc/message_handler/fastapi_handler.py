@@ -17,6 +17,7 @@ from backend.protocol_rpc.message_handler.types import (
 )
 from backend.protocol_rpc.broadcast import Broadcast
 from backend.protocol_rpc.websocket import GLOBAL_CHANNEL
+from backend.node.create_nodes.providers import caller_providers_restricted
 
 MAX_LOG_MESSAGE_LENGTH = 3000
 
@@ -135,6 +136,25 @@ class MessageHandler(IMessageHandler):
         4) GLOBAL channel (fallback only)
         """
 
+        if caller_providers_restricted():
+            if log_event.scope == EventScope.RPC:
+                session = log_event.client_session_id or self.client_session_id
+                if session:
+                    self._publish(
+                        session,
+                        {
+                            "event": log_event.name,
+                            "data": {
+                                "name": log_event.name,
+                                "type": log_event.type.value,
+                                "scope": log_event.scope.value,
+                                "message": log_event.name,
+                            },
+                        },
+                    )
+                return
+            if not (log_event.transaction_hash or log_event.account_address):
+                return
         payload = {"event": log_event.name, "data": log_event.to_dict()}
 
         if log_event.transaction_hash:

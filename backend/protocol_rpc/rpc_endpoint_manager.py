@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import inspect
-import traceback
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -266,7 +265,6 @@ class RPCEndpointManager:
                 return response
             except JSONRPCError as exc:
                 if should_log and definition.log_policy.log_failure:
-                    stack_trace = traceback.format_exc()
                     session_logger.send_message(
                         LogEvent(
                             name="endpoint_error",
@@ -277,7 +275,6 @@ class RPCEndpointManager:
                                 "method": request.method,
                                 "code": exc.code,
                                 "error_data": getattr(exc, "data", None),
-                                "traceback": stack_trace,
                             },
                             account_address=account_address,
                             client_session_id=client_session_id,
@@ -295,26 +292,24 @@ class RPCEndpointManager:
                 )
             except Exception as exc:  # pragma: no cover - safety net
                 if should_log and definition.log_policy.log_failure:
-                    stack_trace = traceback.format_exc()
-                    print(f"Unexpected error in {request.method}:\n{stack_trace}")
                     session_logger.send_message(
                         LogEvent(
                             name="endpoint_error",
                             type=EventType.ERROR,
                             scope=EventScope.RPC,
-                            message=f"Unexpected error in {request.method}: {exc}",
-                            data={"method": request.method, "traceback": stack_trace},
+                            message=f"Unexpected error in {request.method}",
+                            data={"method": request.method},
                             account_address=account_address,
                             client_session_id=client_session_id,
                             transaction_hash=transaction_hash,
                         )
                     )
-                # Database error text exposes SQL and schema; keep it in server logs only.
+                # Never send raw exceptions or bound arguments to the client.
                 internal = InternalError(
                     message=(
                         "Internal database error"
                         if isinstance(exc, SQLAlchemyError)
-                        else str(exc)
+                        else "Internal error"
                     )
                 )
                 return JSONRPCResponse(
@@ -333,6 +328,9 @@ class RPCEndpointManager:
     ) -> Any:
         try:
             bound_arguments = self._bind_rpc_arguments(registered, request.params)
+            params = bound_arguments.get("params")
+            if isinstance(params, dict) and any(k.startswith("_") for k in params):
+                raise InvalidParams(message="Reserved internal call parameter")
         except InvalidParams as exc:
             session_logger.send_message(
                 LogEvent(
@@ -399,24 +397,8 @@ class RPCEndpointManager:
                     filtered_errors.append(error)
 
                 if filtered_errors:
-                    session_logger.send_message(
-                        LogEvent(
-                            name="invalid_params_dependency",
-                            type=EventType.ERROR,
-                            scope=EventScope.RPC,
-                            message=f"Dependency resolution failed for {request.method}",
-                            data={
-                                "method": request.method,
-                                "errors": filtered_errors,
-                                "params": request.params,
-                            },
-                            account_address=extract_account_address_from_rpc(
-                                request.method, request.params
-                            ),
-                            client_session_id=client_session_id,
-                        )
-                    )
-                    raise InvalidParams(message=str(filtered_errors))
+                    # Dependency errors may contain raw input and credentials.
+                    raise InvalidParams(message="Invalid request dependencies")
 
             call_kwargs = dict(values)
             if "msg_handler" in call_kwargs:

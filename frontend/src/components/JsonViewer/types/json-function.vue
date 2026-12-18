@@ -18,7 +18,7 @@ export default {
       attrs: {
         title: this.jsonValue.toString(),
       },
-      innerHTML: '&lt;function&gt;',
+      innerText: '<function>',
     });
   },
 };

@@ -21,9 +21,7 @@ from backend.protocol_rpc.rpc_endpoint_manager import (
     JSONRPCResponse,
     RPCEndpointManager,
 )
-
-
-MAX_BATCH_SIZE = 100
+from backend.protocol_rpc.rate_limit_methods import MAX_BATCH_SIZE
 
 
 logger = logging.getLogger(__name__)
@@ -108,7 +106,7 @@ class FastAPIRPCRouter:
         try:
             rpc_request = JSONRPCRequest(**payload)
         except ValidationError:
-            logger.exception("Invalid JSON-RPC request payload failed validation")
+            logger.warning("Invalid JSON-RPC request payload failed validation")
             error = InvalidRequest().to_dict()
             return JSONRPCResponse(
                 jsonrpc="2.0", error=error, id=payload.get("id")

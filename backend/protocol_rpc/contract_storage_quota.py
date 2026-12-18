@@ -6,7 +6,7 @@ of GiB/day without tripping request or PENDING-queue caps.
 
 This module meters estimated snapshot bytes per contract per UTC day.
 Unset MAX_CONTRACT_SNAPSHOT_BYTES_PER_DAY disables it (self-hosted
-default). Redis failures fail open. The first write of the day is always
+default). Hosted writes require Redis when metered. The first write of the day is always
 allowed so a contract whose single snapshot exceeds the daily budget is
 not hard-locked.
 
@@ -27,7 +27,7 @@ from typing import Any
 from eth_utils import to_checksum_address
 from sqlalchemy import text
 
-from backend.protocol_rpc.exceptions import StorageQuotaExceeded
+from backend.protocol_rpc.exceptions import ServerError, StorageQuotaExceeded
 
 logger = logging.getLogger(__name__)
 
@@ -257,19 +257,20 @@ def enforce_contract_storage_quota(
     if cost <= 0:
         return
 
-    redis_client = _get_redis()
-    if redis_client is None:
-        return
-
     try:
+        redis_client = _get_redis()
+        if redis_client is None:
+            raise RuntimeError("Storage quota unavailable")
         ok, used, reservation = try_consume_daily_bytes(
             redis_client, to_address, cost, limit, transaction_hash
         )
     except Exception:
-        logger.exception(
-            "Contract storage quota Redis error; failing open for %s", to_address
-        )
-        return
+        from backend.node.create_nodes.providers import caller_providers_restricted
+
+        logger.error("Unable to reserve contract storage quota")
+        if caller_providers_restricted():
+            raise ServerError("Storage quota temporarily unavailable") from None
+        return None
 
     if ok:
         return reservation

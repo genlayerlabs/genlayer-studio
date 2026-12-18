@@ -136,13 +136,12 @@ RUN for i in 1 2 3 4 5; do \
     && DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC apt-get install -y --no-install-recommends \
         curl unzip xz-utils ca-certificates python3.12 python3.12-venv python3.12-dev \
         gcc libssl3 musl musl-dev patchelf \
-    && mkdir -p "$HOME/.config/pip/" \
-    && printf "[global]\nbreak-system-packages = true\n" >> "$HOME/.config/pip/pip.conf" \
-    && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.12 2 \
-    && curl -sS https://bootstrap.pypa.io/get-pip.py | python3.12 \
-    && python3.12 -m pip --version \
+    && python3.12 -m venv /opt/studio-venv \
+    && /opt/studio-venv/bin/python -m pip --version \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
+
+ENV PATH="/opt/studio-venv/bin:${PATH}"
 
 # Both old images used the first system UID/GID allocated on the same Ubuntu
 # base (999). Make that contract explicit so existing cache-volume ownership is
@@ -258,9 +257,9 @@ FROM genvm-runtime AS service-base
 ARG path=/app
 WORKDIR $path
 
-ADD backend/requirements.txt backend/requirements.txt
+ADD backend/requirements-runtime.txt backend/requirements-runtime.txt
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --cache-dir=/root/.cache/pip -r backend/requirements.txt
+    pip install --cache-dir=/root/.cache/pip -r backend/requirements-runtime.txt
 
 COPY backend $path/backend
 RUN chown -R studio-user:studio-group $path
@@ -299,9 +298,10 @@ ENTRYPOINT ["/entrypoint.sh"]
 FROM consensus-worker AS base
 
 FROM service-base AS debug
+ENV STUDIO_DEBUG_IMAGE=1
 
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --cache-dir=/root/.cache/pip debugpy
+    pip install --cache-dir=/root/.cache/pip debugpy==1.8.20
 
 RUN groupmod --new-name backend-group studio-group \
     && usermod --login backend-user --home /home/backend-user --move-home studio-user
@@ -316,7 +316,7 @@ ENV HUGGINGFACE_HUB_CACHE=/home/backend-user/.cache/huggingface
 
 USER backend-user
 ENTRYPOINT ["/entrypoint.sh"]
-CMD ["python3", "-m", "debugpy", "--listen", "0.0.0.0:${RPCDEBUGPORT}", "-m", "uvicorn", "asgi:application", "--host", "0.0.0.0", "--port", "${RPCPORT:-4000}", "--reload", "--reload-dir", "/app/backend"]
+CMD ["python3", "-m", "debugpy", "--listen", "127.0.0.1:5678", "-m", "uvicorn", "asgi:application", "--host", "0.0.0.0", "--port", "4000", "--reload", "--reload-dir", "/app/backend"]
 
 # Keep the JSON-RPC production target last so a direct build without --target
 # retains Dockerfile.backend's historical default image.

@@ -1583,11 +1583,17 @@ class ConsensusWorker:
                 # Get or create validators snapshot based on sim_config
                 virtual_validators = []
                 if transaction.sim_config and transaction.sim_config.validators:
+                    from backend.node.create_nodes.providers import (
+                        check_sim_validators,
+                        provider_for_sim_validator,
+                    )
+                    from eth_account import Account
+
+                    check_sim_validators(
+                        transaction.sim_config.validators, transaction=True
+                    )
                     # Handle virtual validators for simulation
                     for validator in transaction.sim_config.validators:
-                        from backend.node.create_nodes.providers import (
-                            provider_for_sim_validator,
-                        )
                         from backend.domain.types import Validator
 
                         llm_provider = provider_for_sim_validator(
@@ -1598,7 +1604,7 @@ class ConsensusWorker:
                             validator.plugin_config,
                         )
 
-                        account = accounts_manager_factory(session).create_new_account()
+                        account = Account.create()
                         virtual_validators.append(
                             Validator(
                                 address=account.address,

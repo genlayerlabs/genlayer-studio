@@ -11,6 +11,13 @@ from typing import Any
 
 
 def show_validator_private_keys_in_rpc() -> bool:
+    if os.getenv("VITE_IS_HOSTED", "").strip().lower() in {
+        "true",
+        "yes",
+        "on",
+        "1",
+    } or os.getenv("ADMIN_API_KEY"):
+        return False
     return os.getenv("SHOW_VALIDATOR_PRIVATE_KEYS_IN_RPC", "").strip().lower() in {
         "1",
         "true",
@@ -28,14 +35,13 @@ def is_private_key_field(key: Any) -> bool:
 
 def sanitize_rpc_private_keys(value: Any) -> Any:
     """Return RPC data with private-key fields removed unless explicitly enabled."""
-    if show_validator_private_keys_in_rpc():
-        return value
 
     if isinstance(value, dict):
         return {
             key: sanitize_rpc_private_keys(item)
             for key, item in value.items()
-            if not is_private_key_field(key)
+            if key not in {"host_data", "custom_plugin_data", "custom_key"}
+            and (not is_private_key_field(key) or show_validator_private_keys_in_rpc())
         }
     if isinstance(value, list):
         return [sanitize_rpc_private_keys(item) for item in value]

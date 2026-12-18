@@ -7,6 +7,7 @@ from sqlalchemy import (
     DateTime,
     Enum,
     Integer,
+    Index,
     PrimaryKeyConstraint,
     String,
     TypeDecorator,
@@ -417,10 +418,16 @@ class ApiKey(Base):
     __table_args__ = (
         PrimaryKeyConstraint("id", name="api_keys_pkey"),
         UniqueConstraint("key_hash", name="api_keys_key_hash_key"),
+        Index(
+            "api_keys_long_prefix_unique",
+            "key_prefix",
+            unique=True,
+            postgresql_where=text("length(key_prefix) > 8"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, init=False)
-    key_prefix: Mapped[str] = mapped_column(String(8))
+    key_prefix: Mapped[str] = mapped_column(String(20))
     key_hash: Mapped[str] = mapped_column(String(64), unique=True)
     tier_id: Mapped[int] = mapped_column(Integer, ForeignKey("api_tiers.id"))
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)

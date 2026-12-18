@@ -1,6 +1,17 @@
 #!/bin/bash
 set -euo pipefail
 
+if [[ "${STUDIO_DEBUG_IMAGE:-}" == 1 ]]; then
+    case "${VITE_IS_HOSTED:-false}" in
+        false|0|no|off) ;;
+        *) echo "Debug image disabled for hosted deployments" >&2; exit 1 ;;
+    esac
+    if [[ -n "${ADMIN_API_KEY:-}" ]]; then
+        echo "Debug image disabled for protected deployments" >&2
+        exit 1
+    fi
+fi
+
 GENVM_RESOLVED_PIN=""
 if [[ -s /genvm/version ]]; then
     GENVM_RESOLVED_PIN="$(head -n 1 /genvm/version)"

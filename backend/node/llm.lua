@@ -52,7 +52,7 @@ local function get_mock_response_from_table(table, message)
 		if key == "" then
 			-- Save default for later, don't match it now
 			default_value = value
-		elseif string.find(message, key) then
+		elseif string.find(message, key, 1, true) then
 			return {
 				data = value,
 				consumed_gen = 0
@@ -91,7 +91,7 @@ local function validate_prompt(mapped_prompt)
 	end
 end
 
-local function handle_custom_plugin(ctx, args, mapped_prompt)
+local function handle_custom_plugin(ctx, args, mapped_prompt, key)
 	local custom_plugin_data = ctx.host_data.custom_plugin_data
 	local content
 	if mapped_prompt.prompt.system_message then
@@ -125,7 +125,7 @@ local function handle_custom_plugin(ctx, args, mapped_prompt)
 		url = custom_plugin_data.plugin_config.api_url,
 		headers = {
 			["Content-Type"] = "application/json",
-			["Authorization"] = "Bearer " .. custom_plugin_data.plugin_config.api_key_env_var
+			["Authorization"] = "Bearer " .. key
 		},
 		body = lib.rs.json_stringify(payload),
 		json = true
@@ -199,7 +199,7 @@ local function try_provider(ctx, args, mapped_prompt, provider_id)
 	local success, result
 	local request
 	if ctx.host_data.custom_plugin_data then
-		success, result = handle_custom_plugin(ctx, args, mapped_prompt)
+		success, result = handle_custom_plugin(ctx, args, mapped_prompt, model_data.value.meta.custom_key)
 	else
 		request = {
 			provider = provider_id,
@@ -376,8 +376,6 @@ local function just_in_backend(ctx, args, mapped_prompt)
 		causes = {"NO_PROVIDER_FOR_PROMPT"},
 		fatal = true,
 		ctx = {
-			prompt = mapped_prompt,
-			host_data = ctx.host_data,
 			primary_model = primary_model,
 			primary_error = primary_error,
 			fallback_model = fallback_model,

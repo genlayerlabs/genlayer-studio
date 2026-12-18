@@ -14,6 +14,13 @@ class _BroadcastMessage:
     message: str
 
 
+def _enqueue(queue: asyncio.Queue, message: _BroadcastMessage | None) -> None:
+    # A stalled browser must not grow an unlimited backlog or block publishers.
+    if queue.full():
+        queue.get_nowait()
+    queue.put_nowait(message)
+
+
 class _BroadcastSubscriber:
     """Async iterator over messages emitted on a channel."""
 
@@ -37,7 +44,7 @@ class _BroadcastSubscription(AbstractAsyncContextManager[_BroadcastSubscriber]):
         self._queue: asyncio.Queue | None = None
 
     async def __aenter__(self) -> _BroadcastSubscriber:
-        self._queue = asyncio.Queue()
+        self._queue = asyncio.Queue(maxsize=32)
         await self._manager._register(self._channel, self._queue)
         return _BroadcastSubscriber(self._queue)
 
@@ -70,7 +77,7 @@ class Broadcast:
             self._channels.clear()
 
         for queue in queues:
-            queue.put_nowait(None)
+            _enqueue(queue, None)
 
     def subscribe(self, channel: str) -> _BroadcastSubscription:
         return _BroadcastSubscription(self, channel)
@@ -82,7 +89,7 @@ class Broadcast:
             subscribers = list(self._channels.get(channel, []))
 
         for queue in subscribers:
-            queue.put_nowait(_BroadcastMessage(message))
+            _enqueue(queue, _BroadcastMessage(message))
 
     async def _register(self, channel: str, queue: asyncio.Queue) -> None:
         async with self._lock:
@@ -95,4 +102,4 @@ class Broadcast:
                 subscribers.remove(queue)
                 if not subscribers:
                     self._channels.pop(channel, None)
-        queue.put_nowait(None)
+        _enqueue(queue, None)

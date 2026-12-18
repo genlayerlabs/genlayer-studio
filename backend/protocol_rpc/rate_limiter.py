@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from contextvars import ContextVar
 import logging
 import os
 import time
@@ -20,6 +21,8 @@ from backend.database_handler.models import ApiKey, ApiTier
 from backend.protocol_rpc.exceptions import RateLimitExceeded
 
 logger = logging.getLogger(__name__)
+
+CALLER_ID: ContextVar[str | None] = ContextVar("rpc_caller_id", default=None)
 
 TIER_CACHE_TTL = 300  # 5 minutes
 DEFAULT_ANON_PER_MINUTE = 30
@@ -54,6 +57,7 @@ READ_BUCKET = "read"
 _CHECK_AND_RECORD_LUA = """
 local now = tonumber(ARGV[1])
 local member = ARGV[2]
+local cost = tonumber(ARGV[9]) or 1
 
 local windows = {
     {key = KEYS[1], seconds = tonumber(ARGV[3]), limit = tonumber(ARGV[4]), name = "minute"},
@@ -77,16 +81,18 @@ end
 for _, w in ipairs(windows) do
     redis.call('ZREMRANGEBYSCORE', w.key, 0, now - w.seconds)
     w.count = redis.call('ZCARD', w.key)
-    if w.count >= w.limit then
+    if w.count + cost > w.limit then
         return {1, w.name, w.limit, w.count, reset_seconds(w)}
     end
 end
 
 -- Phase 2: Record this request (only reached if all windows are under limit)
 for _, w in ipairs(windows) do
-    redis.call('ZADD', w.key, now, member)
+    for i = 1, cost do
+        redis.call('ZADD', w.key, now, member .. ':' .. i)
+    end
     redis.call('EXPIRE', w.key, w.seconds + 60)
-    w.count = w.count + 1
+    w.count = w.count + cost
 end
 
 -- Phase 3: Report whichever window has the least headroom left
@@ -192,7 +198,10 @@ class RateLimiterService:
         return cls(
             redis_client=redis_client,
             get_session=get_session,
-            enabled=os.environ.get("RATE_LIMIT_ENABLED", "false").lower() == "true",
+            enabled=os.environ.get(
+                "RATE_LIMIT_ENABLED", os.getenv("VITE_IS_HOSTED", "false")
+            ).lower()
+            == "true",
             anon_per_minute=int(
                 os.environ.get("RATE_LIMIT_ANON_PER_MINUTE", DEFAULT_ANON_PER_MINUTE)
             ),
@@ -216,6 +225,7 @@ class RateLimiterService:
         api_key: Optional[str],
         client_ip: str,
         is_cheap_read: bool = False,
+        cost: int = 1,
     ) -> Optional[RateLimitUsage]:
         """Check rate limits. Raises RateLimitExceeded if over limit.
 
@@ -227,7 +237,7 @@ class RateLimiterService:
 
         api_key_id: Optional[int] = None
         if api_key:
-            resolved = await self._resolve_api_key(api_key)
+            resolved = await self._resolve_api_key(api_key, lookup_ip=client_ip)
             if resolved is None:
                 raise RateLimitExceeded(message="Invalid API key")
             identity = resolved.identity
@@ -239,10 +249,10 @@ class RateLimiterService:
 
         if is_cheap_read:
             usage = await self._check_windows(
-                identity, limits.scaled(self._read_multiplier), READ_BUCKET
+                identity, limits.scaled(self._read_multiplier), READ_BUCKET, cost
             )
         else:
-            usage = await self._check_windows(identity, limits, STANDARD_BUCKET)
+            usage = await self._check_windows(identity, limits, STANDARD_BUCKET, cost)
         if api_key_id is None:
             return usage
         return replace(usage, api_key_id=api_key_id)
@@ -257,7 +267,11 @@ class RateLimiterService:
         return resolved.id if resolved is not None else None
 
     async def _resolve_api_key(
-        self, raw_key: str, use_cache: bool = True, cache_required: bool = True
+        self,
+        raw_key: str,
+        use_cache: bool = True,
+        cache_required: bool = True,
+        lookup_ip: str | None = None,
     ) -> Optional[ResolvedApiKey]:
         """Look up API key id and tier, using Redis cache."""
         key_hash = hashlib.sha256(raw_key.encode()).hexdigest()
@@ -293,6 +307,11 @@ class RateLimiterService:
                         ),
                     )
 
+        if lookup_ip is not None:
+            # New, unknown keys share an IP budget before the database lookup.
+            await self._check_windows(
+                f"lookup:{lookup_ip}", self._anon_limits, STANDARD_BUCKET
+            )
         # Off the event loop: a sync query here can wait on locks held by coroutines.
         is_active, resolved = await run_in_threadpool(
             self._load_api_key, key_hash, identity, use_cache
@@ -341,8 +360,8 @@ class RateLimiterService:
         self, cache_key: str, is_active: bool, resolved: Optional[ResolvedApiKey]
     ) -> None:
         if not is_active:
-            mapping = {"status": "inactive"}
-        elif resolved is not None:
+            return  # Negative caching creates an unbounded keyspace.
+        if resolved is not None:
             mapping = {
                 "status": "active",
                 "id": str(resolved.id),
@@ -377,6 +396,7 @@ class RateLimiterService:
         identity: str,
         limits: TierLimits,
         bucket: str,
+        cost: int = 1,
     ) -> RateLimitUsage:
         """Atomically prune, check, and record using a Lua script."""
         now = time.time()
@@ -405,6 +425,8 @@ class RateLimiterService:
             str(limits.rate_limit_day),
         ]
 
+        if cost != 1:
+            args.append(str(cost))
         sha = await self._ensure_lua_loaded()
         try:
             result = await self._redis.evalsha(sha, len(keys), *keys, *args)

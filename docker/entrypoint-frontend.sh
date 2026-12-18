@@ -25,6 +25,7 @@ STUDIO_CHAIN_ID="${VITE_CHAIN_ID:-${GENLAYER_CHAIN_ID:-${HARDHAT_CHAIN_ID:-}}}"
 cat > "${CONFIG_DIR}/runtime-config.js" <<EOF
 window.__RUNTIME_CONFIG__ = {
   VITE_GENLAYER_NETWORK: "${VITE_GENLAYER_NETWORK:-localnet}",
+  VITE_STUDIO_SIGNING_DOMAIN: "${STUDIO_SIGNING_DOMAIN:-}",
   VITE_CHAIN_ID: "${STUDIO_CHAIN_ID}",
   VITE_CHAIN_NAME: "${VITE_CHAIN_NAME:-}",
   VITE_JSON_RPC_SERVER_URL: "${VITE_JSON_RPC_SERVER_URL:-http://127.0.0.1:4000/api}",
@@ -44,7 +45,6 @@ window.__RUNTIME_CONFIG__ = {
 EOF
 
 echo "Runtime configuration generated successfully at ${CONFIG_DIR}/runtime-config.js"
-cat "${CONFIG_DIR}/runtime-config.js"
 echo ""
 echo "Starting application in ${MODE} mode..."
 
