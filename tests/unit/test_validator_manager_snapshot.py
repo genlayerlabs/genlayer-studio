@@ -132,3 +132,26 @@ async def test_snapshot_raises_if_not_initialized():
     with pytest.raises(RuntimeError, match="not initialized"):
         async with manager.snapshot():
             pass
+
+
+@pytest.mark.asyncio
+async def test_custom_key_is_only_referenced_in_module_config(monkeypatch):
+    manager = _make_manager()
+    monkeypatch.setenv("CUSTOM_KEY", "dummy-credential")
+    validator = _registry_validator()
+    validator.update(
+        plugin="custom",
+        plugin_config={
+            "api_key_env_var": "CUSTOM_KEY",
+            "api_url": "https://example.test/infer",
+        },
+    )
+    snap = await manager._get_snap_from_registry([validator])
+    await manager._change_providers_from_snapshot(snap)
+    config = manager.genvm_manager.start_module.await_args.args[1]
+    assert "dummy-credential" not in repr((snap, config))
+    assert "custom_plugin_data" not in snap.nodes[0].genvm_host_data
+    assert config["meta"]["custom_providers"]["node-0xabc"] == {
+        "url": "https://example.test/infer",
+        "key": "${ENV[CUSTOM_KEY]}",
+    }

@@ -35,7 +35,7 @@ def _make_snapshot() -> ContractSnapshot:
 
 
 def _make_fatal_error_result(
-    error_code=GenVMErrorCode.LLM_NO_PROVIDER, fatal=True
+    error_code=GenVMErrorCode.LLM_NO_PROVIDER, fatal=True, ctx=None
 ) -> ExecutionResult:
     """Create an ExecutionResult that simulates a fatal infrastructure failure."""
     return ExecutionResult(
@@ -46,7 +46,7 @@ def _make_fatal_error_result(
             raw_error={
                 "causes": ["NO_PROVIDER_FOR_PROMPT"],
                 "fatal": fatal,
-                "ctx": {"primary_model": "gpt-4", "fallback_model": None},
+                "ctx": ctx or {"primary_model": "gpt-4", "fallback_model": None},
             },
         ),
         eq_outputs={},
@@ -182,7 +182,17 @@ async def test_validator_fatal_error_returns_receipt():
     )
 
     node = _make_node(ExecutionMode.VALIDATOR, leader_receipt=leader_receipt)
-    error_result = _make_fatal_error_result(fatal=True)
+    node.validator.llmprovider.plugin = "custom"
+    error_result = _make_fatal_error_result(
+        ctx={
+            "host_data": {
+                "custom_plugin_data": {
+                    "plugin_config": {"api_key_env_var": "dummy-credential"}
+                }
+            },
+            "primary_error": {"status": 500, "body": "dummy-credential"},
+        }
+    )
     error_result.state = MagicMock()
     error_result.state.snapshot.states = {"accepted": {}}
 
@@ -196,5 +206,37 @@ async def test_validator_fatal_error_returns_receipt():
     # _set_vote sees a mismatch → DETERMINISTIC_VIOLATION
     # Consensus layer will check raw_error["fatal"] for replacement
     assert receipt.vote == Vote.DETERMINISTIC_VIOLATION
+    assert "dummy-credential" not in repr(receipt.to_dict())
+    assert receipt.genvm_result["raw_error"]["ctx"]["primary_error"] == {"status": 500}
     assert receipt.genvm_result["raw_error"]["fatal"] is True
     assert receipt.genvm_result["error_code"] == GenVMErrorCode.LLM_NO_PROVIDER
+
+
+@pytest.mark.parametrize("truncated", [False, True])
+def test_provider_fatal_json_never_reaches_worker_detail(truncated):
+    from backend.node.genvm.base import Host
+
+    # v0.6 sends FatalError as JSON text, prefixed by the executor.
+    payload = (
+        'module error: {"causes":["NO_PROVIDER_FOR_PROMPT"],"fatal":true,'
+        '"ctx":{"host_data":{"custom_plugin_data":{"api_key_env_var":"dummy-credential"}},'
+        '"primary_error":{"status":500.0,"body":"dummy-credential"}}}'
+    )
+    result = MagicMock(
+        result_kind=ResultCode.INTERNAL_ERROR,
+        result_data=payload[:-3] if truncated else payload,
+        stderr="",
+    )
+    host = Host(
+        MagicMock(), calldata_bytes=b"", state_proxy=MagicMock(), leader_results=None
+    )
+    with pytest.raises(GenVMInternalError) as caught:
+        host.provide_result(result, MagicMock(), MagicMock())
+
+    error = caught.value
+    assert error.detail is None
+    assert "dummy-credential" not in repr(error)
+    if not truncated:
+        assert error.error_code == GenVMErrorCode.LLM_NO_PROVIDER
+        assert error.is_fatal
+        assert error.ctx["primary_error"] == {"status": 500}

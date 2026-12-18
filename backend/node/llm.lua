@@ -5,7 +5,7 @@ local llm = require("lib-llm")
 local MAX_OUTPUT_TOKENS = 4000
 
 llm.exec_prompt_template_transform = function(args)
-	lib.log{level = "debug", message = "exec_prompt_template_transform", args = args}
+	lib.log{level = "debug", message = "exec_prompt_template_transform"}
 
 	my_data = {
 		EqComparative = { template_id = "eq_comparative", format = "bool" },
@@ -93,8 +93,7 @@ local function validate_prompt(mapped_prompt)
 	end
 end
 
-local function handle_custom_plugin(ctx, args, mapped_prompt)
-	local custom_plugin_data = ctx.host_data.custom_plugin_data
+local function handle_custom_plugin(ctx, args, mapped_prompt, custom, model, config)
 	local content
 	if mapped_prompt.prompt.system_message then
 		content = mapped_prompt.prompt.system_message .. mapped_prompt.prompt.user_message
@@ -102,14 +101,14 @@ local function handle_custom_plugin(ctx, args, mapped_prompt)
 		content = mapped_prompt.prompt.user_message
 	end
 	local payload = {
-		model = custom_plugin_data.model,
+		model = model,
 		messages = {
 			{role = "user", content = content}
 		}
 	}
 
-	-- Convert config values to appropriate types because we could only send strings to genvm
-	for k, v in pairs(custom_plugin_data.config) do
+	-- Preserve conversion of string-valued custom settings.
+	for k, v in pairs(config) do
 		local num = tonumber(v)
 		if num then
 			payload[k] = num
@@ -124,10 +123,10 @@ local function handle_custom_plugin(ctx, args, mapped_prompt)
 
 	local api_request = lib.rs.request(ctx, {
 		method = 'POST',
-		url = custom_plugin_data.plugin_config.api_url,
+		url = custom.url,
 		headers = {
 			["Content-Type"] = "application/json",
-			["Authorization"] = "Bearer " .. custom_plugin_data.plugin_config.api_key_env_var
+			["Authorization"] = "Bearer " .. custom.key
 		},
 		body = lib.rs.json_stringify(payload),
 		json = true
@@ -137,11 +136,7 @@ local function handle_custom_plugin(ctx, args, mapped_prompt)
 	local response_status = api_request.status
 
 	if response_status ~= 200 then
-		return false, {
-			status = response_status,
-			error_message = lib.rs.json_stringify(response_data.error),
-			body = response_data.error,
-		}
+		return nil, response_status
 	end
 
 	local result
@@ -153,7 +148,7 @@ local function handle_custom_plugin(ctx, args, mapped_prompt)
 		result = response_data.choices[1].message.content
 	end
 
-	return true, result
+	return { data = result }
 end
 
 local function try_provider(ctx, args, mapped_prompt, provider_id)
@@ -198,78 +193,40 @@ local function try_provider(ctx, args, mapped_prompt, provider_id)
 		end
 	end
 
-	local success, result
-	local request
-	if ctx.host_data.custom_plugin_data then
-		success, result = handle_custom_plugin(ctx, args, mapped_prompt)
+	local custom_providers = type(llm.rs.meta) == "table" and llm.rs.meta.custom_providers
+	local custom = custom_providers and custom_providers[provider_id]
+	local success, result, status
+	if custom then
+		success, result, status = pcall(handle_custom_plugin, ctx, args, mapped_prompt,
+			custom, model, model_data.value.meta.config)
 	else
-		request = {
+		if next(extra) ~= nil then
+			mapped_prompt.prompt.extra = extra
+		end
+		success, result = pcall(llm.rs.exec_prompt_in_provider, ctx, {
 			provider = provider_id,
 			model = model,
 			prompt = mapped_prompt.prompt,
 			format = mapped_prompt.format,
-		}
-
-		-- Forward extra parameters to the API request body via GenVM's extra field
-		if next(extra) ~= nil then
-			mapped_prompt.prompt.extra = extra
-		end
-
-		success, result = pcall(function ()
-			return llm.rs.exec_prompt_in_provider(
-				ctx,
-				request
-			)
-		end)
-
-		if success then
-			result.consumed_gen = 0
-
-			return result
-		end
+		})
 	end
 
 	if success and result then
-		lib.log{level = "debug", message = "executed with", success = success, type = type(result), res = result, provider_id = provider_id}
+		result.consumed_gen = 0
 		return result
 	end
-	lib.log{level = "warning", message = "LLM provider call result", success = success, type = type(result), res = result, provider_id = provider_id}
 
-	-- Build error info for the caller so provider failures are recorded in the transaction
+	-- Providers can echo Authorization in their error bodies or exceptions.
+	if not success and not custom then
+		local err = lib.rs.as_user_error(result)
+		status = err and err.ctx and err.ctx.status
+	end
 	local error_info = {
 		model = model,
 		provider = provider_id,
+		status = type(status) == "number" and status or nil,
 	}
-
-	if ctx.host_data.custom_plugin_data then
-		-- Custom plugin returns structured error on failure
-		if type(result) == "table" then
-			error_info.status = result.status
-			error_info.error_message = result.error_message
-			error_info.body = result.body
-		else
-			error_info.error_message = tostring(result)
-		end
-		lib.log{level = "warning", message = "custom plugin provider failed", error_info = error_info}
-	else
-		local as_user_error = lib.rs.as_user_error(result)
-		if as_user_error ~= nil then
-			error_info.status = as_user_error.ctx and as_user_error.ctx.status or nil
-			error_info.error_message = tostring(result)
-			if as_user_error.ctx and as_user_error.ctx.body then
-				error_info.body = as_user_error.ctx.body
-			end
-			if llm.overloaded_statuses[as_user_error.ctx.status] then
-				lib.log{level = "warning", message = "service is overloaded", error = as_user_error, request = request}
-			else
-				lib.log{level = "warning", message = "provider failed", error = as_user_error, request = request}
-			end
-		else
-			error_info.error_message = tostring(result)
-			lib.log{level = "warning", message = "provider failed with unexpected error", error = tostring(result), request = request}
-		end
-	end
-
+	lib.log{level = "warning", message = "provider failed", error_info = error_info}
 	return nil, error_info
 end
 
@@ -297,7 +254,7 @@ local function just_in_backend(ctx, args, mapped_prompt)
 
 		-- Only return mock response if a match was found, otherwise fall through to real provider
 		if mock_data.data ~= "no match" then
-			lib.log{level = "debug", message = "executed with mock response", type = type(mock_data), res = mock_data}
+			lib.log{level = "debug", message = "executed with mock response", type = type(mock_data)}
 
 			-- Wrap mock response in the same format as exec_prompt_in_provider returns
 			-- If response_format is "json", keep tables as-is; otherwise stringify
@@ -323,7 +280,7 @@ local function just_in_backend(ctx, args, mapped_prompt)
 				data = data_value,
 				consumed_gen = mock_data.consumed_gen
 			}
-			lib.log{level = "debug", message = "executed with", type = type(result), res = result}
+			lib.log{level = "debug", message = "executed with", type = type(result)}
 			return result
 		else
 			lib.log{level = "debug", message = "no mock match found, falling through to real provider"}
@@ -378,8 +335,8 @@ local function just_in_backend(ctx, args, mapped_prompt)
 		causes = {"NO_PROVIDER_FOR_PROMPT"},
 		fatal = true,
 		ctx = {
-			prompt = mapped_prompt,
-			host_data = ctx.host_data,
+			studio_llm_id = primary_provider_id,
+			fallback_llm_id = fallback_provider_id,
 			primary_model = primary_model,
 			primary_error = primary_error,
 			fallback_model = fallback_model,

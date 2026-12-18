@@ -53,6 +53,7 @@ from .origin.host_fns import ResultCode
 from .origin import logger as genvm_logger
 from .origin.leader_public_data import LeaderPublicData
 from backend.protocol_rpc.ghost_factory import GhostFactoryConfig
+from backend.protocol_rpc.redaction import sanitize_genvm_error
 from .error_codes import (
     extract_error_code,
     extract_error_code_from_timeout,
@@ -108,6 +109,9 @@ class ExecutionError:
     error_code: str | None = None  # Standardized error code (e.g., LLM_RATE_LIMITED)
     raw_error: dict | None = None  # Full Lua error structure (causes, fatal, ctx)
     description: str | None = None
+
+    def __post_init__(self):
+        self.raw_error = sanitize_genvm_error(self.raw_error)
 
     def __repr__(self):
         data = {"kind": self.kind.name, "message": self.message}
@@ -508,6 +512,30 @@ def _close_watched(sock: socket.socket) -> None:
         sock.close()
 
 
+def _decode_provider_error(text: str) -> dict | str:
+    """Recover diagnostics from GenVM v0.6 FatalError JSON inside executor text."""
+    start = text.find('{"causes"')
+    if start < 0 or "NO_PROVIDER_FOR_PROMPT" not in text:
+        return text
+    try:
+        payload, _ = json.JSONDecoder().raw_decode(text, start)
+    except (ValueError, RecursionError):
+        # The executor can truncate the payload. Still suppress raw detail below.
+        return text
+    if payload.get("causes") != ["NO_PROVIDER_FOR_PROMPT"]:
+        return text
+
+    # Legacy JSON can include prompts and full host data. Only recover the
+    # provider diagnostics also extracted from the older Rust debug format.
+    ctx = payload.get("ctx")
+    payload["ctx"] = {
+        name: ctx[name]
+        for name in ("primary_error", "fallback_error")
+        if isinstance(ctx, dict) and isinstance(ctx.get(name), dict)
+    }
+    return payload
+
+
 class Host(genvmhost.IHost):
     """
     Handles all genvm host methods and accumulates results
@@ -588,18 +616,16 @@ class Host(genvmhost.IHost):
                     error_code=error_code,
                 )
         elif res.result_kind == ResultCode.INTERNAL_ERROR:
-            pass
-
-            error_ctx = None
-            error_str = str(res.result_data)
-
-            # Try to extract structured data if result_data is a dict
-            if isinstance(res.result_data, dict):
-                error_ctx = res.result_data.get("ctx")
-                error_code = extract_error_code(res.result_data, res.stderr)
-                causes_raw = res.result_data.get("causes", [])
+            error_data = res.result_data
+            if isinstance(error_data, str):
+                error_data = _decode_provider_error(error_data)
+            error_str = str(sanitize_genvm_error(error_data))
+            if isinstance(error_data, dict):
+                error_ctx = error_data.get("ctx")
+                error_code = extract_error_code(error_data, res.stderr)
+                causes_raw = error_data.get("causes", [])
                 causes = list(causes_raw) if isinstance(causes_raw, list) else []
-                is_fatal = bool(res.result_data.get("fatal", False))
+                is_fatal = bool(error_data.get("fatal", False))
             else:
                 # Parse the ModuleError string to extract details
                 error_code, causes, is_fatal = parse_module_error_string(error_str)
@@ -622,8 +648,10 @@ class Host(genvmhost.IHost):
                 error_code=error_code,
                 causes=causes,
                 is_fatal=is_fatal,
-                ctx=error_ctx,
-                detail=error_str[:1000],
+                ctx=sanitize_genvm_error(error_ctx),
+                detail=(
+                    None if "NO_PROVIDER_FOR_PROMPT" in error_str else error_str[:1000]
+                ),
             )
         else:
             raise Exception(f"invalid result {res.result_kind}")

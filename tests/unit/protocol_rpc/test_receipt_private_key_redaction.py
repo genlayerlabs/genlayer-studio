@@ -230,3 +230,48 @@ def test_explorer_serialize_tx_can_show_private_keys_for_local_debug(monkeypatch
         serialized["consensus_data"]["leader_receipt"][0]["node_config"]["private_key"]
         == SECRET
     )
+
+
+def test_nested_genvm_error_redaction():
+    from backend.protocol_rpc.redaction import sanitize_genvm_error
+
+    nested = [{"apiKey": SECRET, "provider-key-id": SECRET, "status": 500}]
+    error = {"ctx": ({"custom_plugin_data": {"token": SECRET}, "errors": nested},)}
+    assert sanitize_genvm_error(error) == {"ctx": ({"errors": [{"status": 500}]},)}
+    assert nested[0]["apiKey"] == SECRET
+
+
+@pytest.mark.parametrize("show_private", ["true", "false"])
+def test_failed_custom_provider_receipt_and_historic_rpc_errors(
+    monkeypatch, show_private
+):
+    monkeypatch.setenv("SHOW_VALIDATOR_PRIVATE_KEYS_IN_RPC", show_private)
+    raw = {
+        "fatal": True,
+        "causes": ["NO_PROVIDER_FOR_PROMPT"],
+        "ctx": {
+            "host_data": {
+                "custom_plugin_data": {"plugin_config": {"api_key_env_var": SECRET}}
+            },
+            "primary_error": {"status": 500, "error_message": SECRET, "body": SECRET},
+        },
+    }
+    error = genvmbase.ExecutionError(
+        "failed", genvmbase.ResultCode.USER_ERROR, raw_error=raw
+    )
+    assert SECRET not in repr(error)
+    assert error.raw_error["ctx"]["primary_error"] == {"status": 500}
+
+    # Previously persisted receipts bypass ExecutionError construction.
+    tx = _explorer_transaction()
+    tx.consensus_data["validators"][0] = {"genvm_result": {"raw_error": raw}}
+    processor = MagicMock()
+    processor.get_transaction_by_hash.return_value = {
+        "consensus_data": tx.consensus_data
+    }
+    for response in (
+        endpoints.get_transaction_by_hash(processor, "0xabc"),
+        queries._serialize_tx(tx),
+    ):
+        receipt = response["consensus_data"]["validators"][0]
+        assert receipt["genvm_result"]["raw_error"] == error.raw_error
