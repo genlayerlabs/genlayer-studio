@@ -42,8 +42,8 @@ function Render(ctx, payload)
     end
 
     local url_params = '?url=' .. lib.rs.url_encode(payload.url) ..
-        '&mode=' .. payload.mode ..
-        '&waitAfterLoaded=' .. tostring(payload.wait_after_loaded or 0)
+        '&mode=' .. lib.rs.url_encode(payload.mode) ..
+        '&waitAfterLoaded=' .. lib.rs.url_encode(tostring(payload.wait_after_loaded or 0))
 
     -- The webdriver is a trusted internal endpoint (studio sets webdriver_host to
     -- a Docker service hostname, e.g. http://webdriver:5001, which resolves to a
@@ -58,10 +58,6 @@ function Render(ctx, payload)
         error_on_status = true,
         response_body_max_size = payload.size_limit,
         unfiltered = true,
-    })
-
-    lib.log({
-        result = result,
     })
 
     local status = tonumber(result.headers['resulting-status'])

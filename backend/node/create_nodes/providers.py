@@ -1,3 +1,5 @@
+from copy import deepcopy
+from functools import lru_cache
 import json
 import os
 from threading import Thread
@@ -37,8 +39,8 @@ def get_schema() -> dict:
 
 def validate_provider(provider: LLMProvider):
     # Convert to JSON
-    provider_dict = provider.__dict__
-    del provider_dict["id"]
+    provider_dict = vars(provider).copy()
+    provider_dict.pop("id", None)
 
     # Check against schema
     schema = get_schema()
@@ -111,16 +113,14 @@ def get_default_provider_for(provider: str, model: str) -> LLMProvider:
             return LLMProvider(
                 provider=provider,
                 model=model,
-                config=template.config.copy() if template.config else {},
+                config=deepcopy(template.config or {}),
                 plugin=template.plugin,
-                plugin_config=(
-                    template.plugin_config.copy() if template.plugin_config else {}
-                ),
+                plugin_config=(deepcopy(template.plugin_config or {})),
             )
         raise ValueError(f"No default provider found for {provider} and {model}")
     if len(matches) > 1:
         raise ValueError(f"Multiple default providers found for {provider} and {model}")
-    return matches[0]
+    return deepcopy(matches[0])
 
 
 _SIM_MOCK_KEYS = {"mock_response", "mock_web_response"}
@@ -128,7 +128,21 @@ _SIM_PLUGIN_CONFIG_KEYS = {"api_url", "api_key_env_var", *_SIM_MOCK_KEYS}
 
 
 def caller_providers_restricted() -> bool:
-    return os.getenv("VITE_IS_HOSTED") == "true" or bool(os.getenv("ADMIN_API_KEY"))
+    return (
+        os.getenv("VITE_IS_HOSTED", "").strip().lower() in {"true", "1", "yes", "on"}
+        or bool(os.getenv("ADMIN_API_KEY"))
+        or os.getenv("STUDIO_RESTRICT_PROVIDERS") == "true"
+    )
+
+
+MAX_SIM_VALIDATORS = 8
+
+
+def check_sim_validators(validators, *, transaction: bool) -> None:
+    if not isinstance(validators, list) or len(validators) > MAX_SIM_VALIDATORS:
+        raise ValueError(f"Expected at most {MAX_SIM_VALIDATORS} simulation validators")
+    if transaction and validators and caller_providers_restricted():
+        raise ValueError("Hosted transactions must use the server validator pool")
 
 
 def _reject_templates(value, where: str) -> None:
@@ -144,6 +158,66 @@ def _reject_templates(value, where: str) -> None:
     elif isinstance(value, list):
         for v in value:
             _reject_templates(v, where)
+
+
+def validate_hosted_binding(provider: LLMProvider) -> None:
+    """Check stored validators too, including rows predating the RPC policy."""
+    _reject_templates(vars(provider), "validator")
+    binding = (
+        provider.provider,
+        provider.plugin,
+        provider.plugin_config.get("api_url"),
+        provider.plugin_config.get("api_key_env_var"),
+    )
+    allowed = [
+        (
+            p.provider,
+            p.plugin,
+            p.plugin_config.get("api_url"),
+            p.plugin_config.get("api_key_env_var"),
+        )
+        for p in get_default_providers()
+    ]
+    # Deployment-managed routing differs from the local router preset.
+    allowed.append(
+        (
+            "llm-router",
+            "openai-compatible",
+            "https://router.ygr.ai",
+            "LLM_ROUTER_API_KEY",
+        )
+    )
+    allowed.append(
+        (
+            "llm-router",
+            "openai-compatible",
+            "https://api.unhardcoded.com",
+            "UNHARDCODED_API_KEY",
+        )
+    )
+    if provider.plugin == "custom" or binding not in allowed:
+        raise ValueError("Untrusted hosted validator binding")
+
+
+@lru_cache(maxsize=1)
+def _deployment_models(raw: str) -> dict[tuple[str, str], LLMProvider]:
+    """Use only operator-defined models when the RPC deployment provides them."""
+    models = {}
+    for row in json.loads(raw):
+        spec = get_default_provider_for(row["provider"], row["model"])
+        for name in ("plugin", "plugin_config", "config"):
+            if row.get(name) is not None:
+                setattr(spec, name, row[name])
+        validate_hosted_binding(spec)
+        models[(spec.provider, spec.model)] = spec
+    return models
+
+
+def hosted_models() -> dict[tuple[str, str], LLMProvider]:
+    raw = os.getenv("VALIDATORS_CONFIG_JSON")
+    if raw:
+        return _deployment_models(raw)
+    return {(p.provider, p.model): p for p in get_default_providers()}
 
 
 def provider_for_sim_validator(
@@ -184,7 +258,18 @@ def provider_for_sim_validator(
         validate_provider(llm_provider)
         return llm_provider
 
-    registered = get_default_provider_for(provider, model)
+    registered = hosted_models().get((provider, model))
+    if registered is None:
+        raise ValueError("Model is not registered")
+    if config and config != registered.config:
+        if set(config) - {"temperature", "max_tokens"}:
+            raise ValueError("Unsupported model options")
+        temperature = config.get("temperature", 1)
+        limit = config.get("max_tokens", 1)
+        if type(temperature) not in (float, int) or not 0 <= temperature <= 2:
+            raise ValueError("Invalid temperature")
+        if type(limit) is not int or not 1 <= limit <= 4096:
+            raise ValueError("Invalid max_tokens")
     if plugin is not None and plugin != registered.plugin:
         raise ValueError(
             f"Plugin {plugin!r} is not registered for {provider} and {model}"
@@ -204,9 +289,9 @@ def provider_for_sim_validator(
     llm_provider = LLMProvider(
         provider=registered.provider,
         model=registered.model,
-        config=dict(registered.config if config is None else config),
+        config=deepcopy(registered.config if config is None else config),
         plugin=registered.plugin,
-        plugin_config={**registered.plugin_config, **plugin_config},
+        plugin_config={**deepcopy(registered.plugin_config), **plugin_config},
     )
     validate_provider(llm_provider)
     return llm_provider

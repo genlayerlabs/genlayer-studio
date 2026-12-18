@@ -16,7 +16,7 @@ load_dotenv()
 
 from backend.protocol_rpc.api_key_redaction import (
     install_log_redaction,
-    scrub_sentry_event,
+    init_sentry,
 )
 from backend.protocol_rpc.app_lifespan import RPCAppSettings, rpc_app_lifespan
 from backend.protocol_rpc.dependencies import (
@@ -36,28 +36,7 @@ logger = logging.getLogger(__name__)
 
 SENTRY_DSN = os.getenv("SENTRY_DSN", None)
 if SENTRY_DSN:
-    import sentry_sdk
-
-    sentry_sdk.init(
-        dsn=SENTRY_DSN,
-        # API keys can arrive as a path segment, and with send_default_pii and
-        # full trace sampling below, request URLs reach Sentry on *every*
-        # transaction. Scrub keys out before anything leaves the process.
-        before_send=scrub_sentry_event,
-        before_send_transaction=scrub_sentry_event,
-        # Add data like request headers and IP for users,
-        # see https://docs.sentry.io/platforms/python/data-management/data-collected/ for more info
-        send_default_pii=True,
-        # Set traces_sample_rate to 1.0 to capture 100%
-        # of transactions for tracing.
-        traces_sample_rate=1.0,
-        # Set profile_session_sample_rate to 1.0 to profile 100%
-        # of profile sessions.
-        profile_session_sample_rate=1.0,
-        # Set profile_lifecycle to "trace" to automatically
-        # run the profiler on when there is an active transaction
-        profile_lifecycle="trace",
-    )
+    init_sentry(SENTRY_DSN)
 
 
 @asynccontextmanager

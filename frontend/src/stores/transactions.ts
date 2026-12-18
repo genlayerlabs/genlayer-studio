@@ -1,3 +1,6 @@
+import { useWallet } from '@/hooks/useWallet';
+import { getRuntimeConfig } from '@/utils/runtimeConfig';
+import { studioSignaturePrefix } from '@/utils/studioSignatures';
 import { defineStore } from 'pinia';
 import { ref, computed, watch } from 'vue';
 import type { TransactionItem } from '@/types';
@@ -17,6 +20,9 @@ const NON_STUDIO_POLL_INTERVAL_MS = 5_000;
 const NON_STUDIO_NOT_FOUND_GRACE_MS = 30_000;
 
 export const useTransactionsStore = defineStore('transactionsStore', () => {
+  const wallet = getRuntimeConfig('VITE_STUDIO_SIGNING_DOMAIN')
+    ? useWallet()
+    : undefined;
   const genlayer = useGenlayer();
   const genlayerClient = computed(() => genlayer.client.value);
   const transactionClient = computed(() => genlayer.transactionClient.value);
@@ -255,6 +261,36 @@ export const useTransactionsStore = defineStore('transactionsStore', () => {
   }
 
   async function cancelTransaction(txHash: `0x${string}`) {
+    if (
+      networkStore.isStudio &&
+      getRuntimeConfig('VITE_STUDIO_SIGNING_DOMAIN')
+    ) {
+      const { useAccountsStore } = await import('./accounts');
+      const { useRpcClient } = await import('@/hooks');
+      const { concat, keccak256, stringToBytes, toBytes } =
+        await import('viem');
+      const { privateKeyToAccount } = await import('viem/accounts');
+      const account = useAccountsStore().selectedAccount;
+      if (!account) throw new Error('Choose the sender account to cancel');
+      const hash = keccak256(
+        concat([
+          studioSignaturePrefix(networkStore.chainId, 'cancel'),
+          stringToBytes('cancel_transaction'),
+          toBytes(txHash),
+        ]),
+      );
+      const signature = account.privateKey
+        ? await privateKeyToAccount(account.privateKey).signMessage({
+            message: { raw: hash },
+          })
+        : await wallet?.walletProvider.value?.request({
+            method: 'personal_sign',
+            params: [hash, account.address],
+          });
+      if (!signature) throw new Error('Missing sender signature');
+      await useRpcClient().cancelTransaction(txHash, signature);
+      return;
+    }
     await transactionClient.value?.cancelTransaction({
       hash: txHash as TransactionHash,
     });

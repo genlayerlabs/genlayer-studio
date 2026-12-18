@@ -137,6 +137,8 @@ def _select_api_keys(session: Session, api_key_id: Any, key_prefix: Any) -> list
         filtered = True
 
     keys = query.order_by(ApiKey.id).all()
+    if key_prefix is not None and len(keys) > 1:
+        raise InvalidParams(message="Ambiguous key prefix. Supply api_key_id")
     if filtered and not keys:
         raise NotFoundError(message="API key not found")
     return keys

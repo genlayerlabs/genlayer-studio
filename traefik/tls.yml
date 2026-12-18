@@ -7,3 +7,26 @@ tls:
       defaultCertificate:
         certFile: /etc/ssl/traefik/genlayer.com.crt
         keyFile: /etc/ssl/traefik/genlayer.com.key
+
+# Explicit routes avoid granting the public proxy access to the Docker API.
+http:
+  routers:
+    frontend:
+      rule: 'Host(`{{ env "SERVER_NAME" }}`)'
+      entryPoints: [websecure]
+      tls: {}
+      service: frontend
+    jsonrpc:
+      rule: 'Host(`{{ env "SERVER_NAME" }}`) && (PathPrefix(`/api`) || PathPrefix(`/socket.io`) || PathPrefix(`/ws`) || Path(`/health`))'
+      entryPoints: [websecure]
+      tls: {}
+      service: jsonrpc
+  services:
+    frontend:
+      loadBalancer:
+        servers:
+          - url: 'http://frontend:{{ env "FRONTEND_PORT" }}'
+    jsonrpc:
+      loadBalancer:
+        servers:
+          - url: 'http://jsonrpc:{{ env "RPCPORT" }}'

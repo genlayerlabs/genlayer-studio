@@ -39,16 +39,13 @@ class NativeWebSocketClient {
       this.ws = new WebSocket(this.url);
 
       this.ws.onopen = () => {
-        this.id = `ws-${Date.now()}`;
-        this.connected = true;
+        this.id = null;
+        this.connected = false;
         this.reconnectAttempts = 0;
         this.reconnectTimeout = 1000;
 
         // Start ping/pong heartbeat to keep connection alive
         this.startPingInterval();
-
-        // Trigger connect event
-        this.triggerEvent('connect', null);
 
         // Re-subscribe to topics after reconnection
         if (this.subscribedTopics.size > 0) {
@@ -128,6 +125,14 @@ class NativeWebSocketClient {
 
   private handleMessage(message: WebSocketMessage) {
     const { event, data } = message;
+
+    if (event === 'connect') {
+      if (this.connected || typeof data?.id !== 'string' || !data.id) return;
+      this.id = data.id;
+      this.connected = true;
+      this.triggerEvent('connect', null);
+      return;
+    }
 
     // Handle internal events
     if (event === 'subscribed') {

@@ -871,11 +871,13 @@ def rpc_admin_create_api_key(
 async def rpc_admin_deactivate_api_key(
     key_prefix: str,
     admin_key: str = None,
+    api_key_id: int | None = None,
     session: Session = Depends(get_db_session),
     rate_limiter=Depends(get_rate_limiter),
 ) -> dict:
     return await impl.admin_deactivate_api_key(
         session=session,
+        api_key_id=api_key_id,
         key_prefix=key_prefix,
         rate_limiter=rate_limiter,
         admin_key=admin_key,

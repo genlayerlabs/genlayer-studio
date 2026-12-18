@@ -91,10 +91,10 @@ async def test_database_errors_do_not_reach_rpc_response():
 
 
 @pytest.mark.asyncio
-async def test_other_unexpected_errors_keep_their_message():
+async def test_other_unexpected_errors_hide_their_message():
     response = await _invoke_failing(RuntimeError("contract not found"))
 
-    assert response.error["message"] == "contract not found"
+    assert response.error["message"] == "Internal error"
 
 
 def test_session_manager_engine_hides_bound_parameters(tmp_path):

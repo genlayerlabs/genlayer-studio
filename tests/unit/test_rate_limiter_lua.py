@@ -167,3 +167,17 @@ def test_denial_does_not_consume_capacity():
         """
     )
     assert "ok" in out
+
+
+def test_batch_is_charged_atomically():
+    out = _run_lua(
+        """
+        local batch = argv(1000, "batch", 4, 100, 1000)
+        batch[9] = "3"
+        assert(run(1000,K,batch)[4] == 3)
+        assert(run(1001,K,batch)[1] == 1)
+        assert(run(1002,K,argv(1002, "one", 4,100,1000))[4] == 4)
+        print("ok")
+    """
+    )
+    assert "ok" in out

@@ -12,8 +12,13 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from backend.protocol_rpc.exceptions import RateLimitExceeded
-from backend.protocol_rpc.rate_limit_methods import is_cheap_read_payload
-from backend.protocol_rpc.rate_limiter import RateLimiterService, RateLimitUsage
+from backend.protocol_rpc.rate_limit_methods import classify_rpc_body
+from backend.node.create_nodes.providers import caller_providers_restricted
+from backend.protocol_rpc.rate_limiter import (
+    CALLER_ID,
+    RateLimiterService,
+    RateLimitUsage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,14 +43,7 @@ def _rpc_path_segment(path: str) -> Optional[str]:
     return segment
 
 
-DEFAULT_TRUSTED_PROXY_CIDRS = (
-    "127.0.0.0/8",
-    "10.0.0.0/8",  # NOSONAR - RFC1918 private proxy range.
-    "172.16.0.0/12",  # NOSONAR - RFC1918 private proxy range.
-    "192.168.0.0/16",  # NOSONAR - RFC1918 private proxy range.
-    "::1/128",
-    "fc00::/7",
-)
+DEFAULT_TRUSTED_PROXY_CIDRS = ("127.0.0.1/32", "::1/128")
 
 
 def _load_trusted_proxy_networks():
@@ -73,31 +71,60 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         self._trusted_proxy_networks = _load_trusted_proxy_networks()
 
     async def dispatch(self, request: Request, call_next) -> Response:
-        # Only rate-limit the JSON-RPC endpoint. This gate must cover every
+        # Cover Explorer reads and every
         # path the /api/{api_key} route can match, not just key-shaped ones —
         # anything the route serves but this misses would be an unlimited,
         # unauthenticated RPC endpoint.
-        if not self._is_rpc_path(request.url.path) or request.method != "POST":
+        explorer = request.method == "GET" and request.url.path.startswith(
+            "/api/explorer/"
+        )
+        if not explorer and (
+            not self._is_rpc_path(request.url.path) or request.method != "POST"
+        ):
             return await call_next(request)
 
         rate_limiter: Optional[RateLimiterService] = getattr(
             request.app.state, "rate_limiter", None
         )
+        client_ip = self._client_ip(request)
+        try:
+            ip = ip_address(client_ip)
+            if ip.version == 6:
+                client_ip = str(ip.ipv4_mapped or ip_network((ip, 64), strict=False))
+        except ValueError:
+            client_ip = "unknown"
+
+        async def forward():
+            key_id = getattr(request.state, "api_key_id", None)
+            identity = f"key:{key_id}" if isinstance(key_id, int) else f"ip:{client_ip}"
+            token = CALLER_ID.set(identity)
+            try:
+                return await call_next(request)
+            finally:
+                CALLER_ID.reset(token)
+
         if rate_limiter is None:
-            return await call_next(request)
+            if caller_providers_restricted():
+                return JSONResponse(
+                    status_code=503,
+                    content={"detail": "Service temporarily unavailable"},
+                )
+            return await forward()
 
         api_key = self._api_key(request)
         if not rate_limiter.enabled:
             await self._identify_api_key(request, rate_limiter, api_key)
-            return await call_next(request)
+            return await forward()
 
-        client_ip = self._client_ip(request)
-        is_cheap_read = await self._is_cheap_read(request)
+        is_cheap_read, cost = (True, 1) if explorer else await self._classify(request)
 
         usage: Optional[RateLimitUsage] = None
         try:
             usage = await rate_limiter.check_rate_limit(
-                api_key, client_ip, is_cheap_read=is_cheap_read
+                api_key,
+                client_ip,
+                is_cheap_read=is_cheap_read,
+                **({"cost": cost} if cost > 1 else {}),
             )
             if usage is not None:
                 request.state.api_key_id = usage.api_key_id
@@ -112,6 +139,20 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 headers=self._denial_headers(exc),
             )
         except Exception:
+            if caller_providers_restricted():
+                logger.error("Hosted rate limiter unavailable")
+                return JSONResponse(
+                    status_code=503,
+                    headers={"Retry-After": "5"},
+                    content={
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": -32002,
+                            "message": "Service temporarily unavailable",
+                        },
+                    },
+                )
             logger.warning(
                 "Rate limiter unavailable, allowing request through",
                 exc_info=True,
@@ -120,7 +161,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 request, rate_limiter, api_key, use_cache=False
             )
 
-        response = await call_next(request)
+        response = await forward()
         if usage is not None:
             response.headers.update(usage.as_headers())
         return response
@@ -170,7 +211,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             return segment
         return request.headers.get("X-API-Key")
 
-    async def _is_cheap_read(self, request: Request) -> bool:
+    async def _classify(self, request: Request) -> tuple[bool, int]:
         """Classify the request body, charging the stricter bucket on any doubt.
 
         Reading the body here is safe because Starlette's BaseHTTPMiddleware
@@ -185,8 +226,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 "Could not read request body to classify rate limit bucket",
                 exc_info=True,
             )
-            return False
-        return is_cheap_read_payload(raw_body)
+            return False, 1
+        return classify_rpc_body(raw_body)
 
     @staticmethod
     def _denial_headers(exc: RateLimitExceeded) -> dict:

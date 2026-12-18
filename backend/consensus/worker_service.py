@@ -588,23 +588,9 @@ async def lifespan(app: FastAPI):
 
 SENTRY_DSN = os.getenv("SENTRY_DSN", None)
 if SENTRY_DSN:
-    import sentry_sdk
+    from backend.protocol_rpc.api_key_redaction import init_sentry
 
-    sentry_sdk.init(
-        dsn=SENTRY_DSN,
-        # Add data like request headers and IP for users,
-        # see https://docs.sentry.io/platforms/python/data-management/data-collected/ for more info
-        send_default_pii=True,
-        # Set traces_sample_rate to 1.0 to capture 100%
-        # of transactions for tracing.
-        traces_sample_rate=1.0,
-        # Set profile_session_sample_rate to 1.0 to profile 100%
-        # of profile sessions.
-        profile_session_sample_rate=1.0,
-        # Set profile_lifecycle to "trace" to automatically
-        # run the profiler on when there is an active transaction
-        profile_lifecycle="trace",
-    )
+    init_sentry(SENTRY_DSN)
 
 # Create FastAPI app
 app = FastAPI(title="Consensus Worker Service", version="1.0.0", lifespan=lifespan)
@@ -831,17 +817,7 @@ async def worker_status():
     }
 
 
-@app.get("/stop")
-async def stop_worker():
-    """Gracefully stop the worker. Used by K8s preStop lifecycle hook."""
-    global worker
-
-    if worker:
-        worker.stop()
-        return {"message": f"Worker {worker.worker_id} stopping"}
-
-    return {"error": "No worker to stop"}
-
+# Kubernetes sends SIGTERM to the worker entrypoint. Shutdown is signal-only.
 
 if __name__ == "__main__":
     import uvicorn

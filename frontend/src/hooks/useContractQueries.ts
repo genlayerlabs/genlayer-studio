@@ -1,3 +1,4 @@
+import { studioSignaturePrefix } from '@/utils/studioSignatures';
 import { watch, ref, computed } from 'vue';
 import { useQuery, useQueryClient } from '@tanstack/vue-query';
 import type {
@@ -802,8 +803,8 @@ export function useContractQueries() {
       await ensureCorrectChain();
 
       // Sign the upgrade request
-      // Message: keccak256(contract_address + nonce_bytes32 + keccak256(new_code))
-      // Including nonce prevents replay attacks (nonce increments after each tx)
+      // Include the configured chain, deployment and action before the payload.
+      // The server supplies the replay counter for the active signature version.
       const { keccak256, toBytes, concat, toHex, stringToBytes, pad } =
         await import('viem');
       const { privateKeyToAccount } = await import('viem/accounts');
@@ -823,6 +824,7 @@ export function useContractQueries() {
         const newCodeHash = keccak256(stringToBytes(contractCode));
         const messageHash = keccak256(
           concat([
+            studioSignaturePrefix(networkStore.chainId, 'upgrade'),
             toBytes(contractAddress as `0x${string}`),
             toBytes(nonceBytes),
             toBytes(newCodeHash),
@@ -841,7 +843,7 @@ export function useContractQueries() {
           // External wallet - request signature via AppKit provider
           signature = (await wallet.walletProvider.value.request({
             method: 'personal_sign',
-            params: [toHex(messageHash), account.address],
+            params: [messageHash, account.address],
           })) as string;
         } else {
           console.warn(

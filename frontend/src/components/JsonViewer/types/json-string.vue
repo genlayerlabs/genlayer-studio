@@ -29,7 +29,7 @@ export default {
     },
   },
   render() {
-    let value = this.jsonValue;
+    const value = this.jsonValue;
     const islink = REG_LINK.test(value);
     let domItem;
 
@@ -49,14 +49,24 @@ export default {
         },
         ref: 'itemRef',
       };
-      if (islink) {
-        value = `<a href="${value}" target="_blank" class="jv-link">${value}</a>`;
-        domItem.innerHTML = `"${value.toString()}"`;
-      } else {
+      if (!islink) {
         domItem.innerText = `"${value.toString()}"`;
       }
     }
 
+    const link =
+      islink && this.expand
+        ? h(
+            'a',
+            {
+              href: value.toString(),
+              target: '_blank',
+              rel: 'noopener noreferrer',
+              class: 'jv-link',
+            },
+            value.toString(),
+          )
+        : null;
     return h('span', {}, [
       this.canExtend &&
         h('span', {
@@ -72,7 +82,7 @@ export default {
         },
         ref: 'holderRef',
       }),
-      h('span', domItem),
+      h('span', domItem, link ? ['"', link, '"'] : undefined),
     ]);
   },
 };

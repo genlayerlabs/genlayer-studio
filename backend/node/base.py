@@ -82,15 +82,8 @@ def _env_bool(name: str, default: bool = False) -> bool:
 
 
 def _genvm_debug_mode() -> str:
-    """genvm-manager `debug_mode` level for the run request.
-
-    `unsafe` (dev/stg default) captures unbounded output and enables the
-    `:latest`/`:test` runner aliases that studio's bundled contracts depend
-    on; only `unsafe`/`unsafe-tracing` resolve those floating aliases. Prd
-    sets GENVM_DEBUG_MODE=false -> `safe` (consensus-safe) so the aliases
-    fail fast.
-    """
-    return "unsafe" if _env_bool("GENVM_DEBUG_MODE", default=True) else "safe"
+    """Floating runner aliases require explicit opt-in for local development."""
+    return "unsafe" if _env_bool("GENVM_DEBUG_MODE", default=False) else "safe"
 
 
 def _filter_genvm_log_by_level(genvm_log: list[dict]) -> list[dict]:
@@ -432,10 +425,49 @@ _MODULE_MAP = {
 _CHECK_INSTALL_TIMEOUT_SECONDS = 300
 
 
+def _genvm_environment() -> dict[str, str] | None:
+    """Keep application and infrastructure secrets out of hosted subprocesses."""
+    from backend.node.create_nodes.providers import (
+        caller_providers_restricted,
+        get_default_providers,
+    )
+
+    if not caller_providers_restricted():
+        return None
+    allowed = {
+        "PATH",
+        "HOME",
+        "LANG",
+        "TZ",
+        "TMPDIR",
+        "LD_LIBRARY_PATH",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "RUST_LOG",
+        "RUST_BACKTRACE",
+        "WEBDRIVERHOST",
+        "WEBDRIVERPORT",
+        "UNHARDCODED_API_KEY",
+        "GENVMROOT",
+        "GENVM_CACHE_DIR",
+        "GENVM_DEBUG_MODE",
+        "GENVM_WEB_DEBUG",
+        "GENVM_LLM_DEBUG",
+        "GENVM_TAG",
+        "GENVM_REF",
+        "GENVM_EXECUTOR_VERSION_NAME",
+    }
+    allowed.update(
+        p.plugin_config.get("api_key_env_var") for p in get_default_providers()
+    )
+    return {k: v for k, v in os.environ.items() if k in allowed}
+
+
 async def _check_genvm_install(genvm_root: Path) -> None:
     """Validate Studio's schedule against the installed GenVM before serving it."""
     proc = await asyncio.subprocess.create_subprocess_exec(
         *chainforks.check_install_argv(genvm_root),
+        env=_genvm_environment(),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
@@ -512,6 +544,7 @@ class Manager:
             "3999",
             "--die-with-parent",
             *chainforks.manager_args(),
+            env=_genvm_environment(),
             stdin=asyncio.subprocess.DEVNULL,
             stdout=stream_target,
             stderr=stream_target,

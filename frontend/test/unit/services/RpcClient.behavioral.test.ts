@@ -13,6 +13,7 @@ const mockWsClient = {
   connected: false,
   id: 'test-session-id',
   on: vi.fn(),
+  off: vi.fn(),
 };
 const mockNetworkStore = {
   rpcUrl: 'http://localhost:4000/api',
@@ -63,11 +64,31 @@ describe('RpcClient — behavioral contract', () => {
     const connectCallback = mockWsClient.on.mock.calls.find(
       (c: any[]) => c[0] === 'connect',
     )?.[1];
+    mockWsClient.id = 'server-issued';
     if (connectCallback) connectCallback();
 
     await callPromise;
     expect(resolved).toBe(true);
+    expect(mockFetch.mock.calls[0][1].headers['x-session-id']).toBe(
+      'server-issued',
+    );
+    expect(mockWsClient.off).toHaveBeenCalledWith('connect', connectCallback);
     expect(mockFetch).toHaveBeenCalled();
+  });
+
+  it('sends no session header when the event stream is unavailable', async () => {
+    vi.resetModules();
+    const { RpcClient } = await import('@/clients/rpc');
+    mockWsClient.id = '';
+    const result = new RpcClient().call({ method: 'ping', params: [] });
+    const disconnect = mockWsClient.on.mock.calls.find(
+      (c: any[]) => c[0] === 'disconnect',
+    )?.[1];
+    disconnect();
+    await result;
+    expect(mockFetch.mock.calls[0][1].headers).not.toHaveProperty(
+      'x-session-id',
+    );
   });
 
   it('on Studio: does not block if WS is already connected', async () => {

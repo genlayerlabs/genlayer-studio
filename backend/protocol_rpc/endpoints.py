@@ -1,5 +1,9 @@
 # rpc/endpoints.py
 import copy
+import hmac
+from collections import OrderedDict
+from threading import Lock
+from eth_account import Account
 import math
 import random
 import json
@@ -17,6 +21,7 @@ from backend.protocol_rpc.exceptions import (
     NotFoundError,
     QueueDepthExceeded,
 )
+from backend.protocol_rpc.rate_limiter import CALLER_ID
 from backend.protocol_rpc.redaction import (
     sanitize_rpc_private_keys as _sanitize_rpc_private_keys,
 )
@@ -37,7 +42,10 @@ from backend.rollup.consensus_service import ConsensusService
 from backend.database_handler.models import Base, TransactionStatus
 from backend.domain.types import LLMProvider, Validator, TransactionType, SimConfig
 from backend.node.create_nodes.providers import (
+    caller_providers_restricted,
+    check_sim_validators,
     get_default_provider_for,
+    hosted_models,
     provider_for_sim_validator,
     validate_provider,
 )
@@ -161,7 +169,10 @@ _RATE_LIMIT_MAX = int(
     os.environ.get("GEN_CALL_RATE_LIMIT_MAX", "20")
 )  # max requests per window per address
 
-_address_request_log: dict[str, list[float]] = {}  # {address: [timestamp, ...]}
+_address_request_log: dict[tuple[str | None, str], list[float]] = {}
+_next_address_sweep = 0.0
+_active_executions: dict[str, int] = {}
+_PER_CALLER_CONCURRENCY = max(1, _GENVM_CONCURRENCY // 4)
 
 _rate_limit_logger = logging.getLogger(__name__ + ".rate_limit")
 _gen_call_singleflight_logger = logging.getLogger(__name__ + ".singleflight")
@@ -181,8 +192,15 @@ _LEGACY_NEW_TRANSACTION_RECEIPT_LOG = os.environ.get(
 def _check_rate_limit(address: str) -> None:
     """Reject if address exceeds rate limit. Prunes old entries."""
     now = time.monotonic()
-    timestamps = _address_request_log.get(address, [])
+    global _next_address_sweep
     cutoff = now - _RATE_LIMIT_WINDOW
+    if now >= _next_address_sweep:
+        for old_key, times in list(_address_request_log.items()):
+            if not times or times[-1] <= cutoff:
+                del _address_request_log[old_key]
+        _next_address_sweep = now + _RATE_LIMIT_WINDOW
+    key = (CALLER_ID.get(), address.lower())
+    timestamps = _address_request_log.get(key, [])
     timestamps = [t for t in timestamps if t > cutoff]
     if len(timestamps) >= _RATE_LIMIT_MAX:
         _rate_limit_logger.warning(
@@ -194,12 +212,19 @@ def _check_rate_limit(address: str) -> None:
             data={"address": address, "retry_after_seconds": _RATE_LIMIT_WINDOW},
         )
     timestamps.append(now)
-    _address_request_log[address] = timestamps
+    _address_request_log[key] = timestamps
 
 
 @asynccontextmanager
 async def _admit_genvm_call(method: str, to_address: str | None):
     """Reject GenVM-backed RPC calls instead of queueing unlimited work."""
+    caller = CALLER_ID.get()
+    if caller and _active_executions.get(caller, 0) >= _PER_CALLER_CONCURRENCY:
+        raise JSONRPCError(
+            code=-32006,
+            message="Caller execution limit reached",
+            data={"retry_after_seconds": 2},
+        )
     if _genvm_admission_semaphore.locked():
         _rate_limit_logger.warning(
             "GenVM at capacity (%s concurrent) - rejecting %s to %s",
@@ -214,9 +239,15 @@ async def _admit_genvm_call(method: str, to_address: str | None):
         )
 
     await _genvm_admission_semaphore.acquire()
+    if caller:
+        _active_executions[caller] = _active_executions.get(caller, 0) + 1
     try:
         yield
     finally:
+        if caller:
+            _active_executions[caller] -= 1
+            if not _active_executions[caller]:
+                del _active_executions[caller]
         _genvm_admission_semaphore.release()
 
 
@@ -466,6 +497,44 @@ def sim_estimate_message_reveal_gas(
 
 
 ####### ADMIN ACCESS CONTROL #######
+def _signature_prefix(action: str) -> bytes:
+    # Operators opt in together with their clients. Never derive this from Host.
+    domain = os.getenv("STUDIO_SIGNING_DOMAIN")
+    if not domain:
+        return b""
+    return f"GenLayer Studio v1:{get_simulator_chain_id()}:{domain}:{action}:".encode()
+
+
+_admin_failures: OrderedDict[str, tuple[float, int]] = OrderedDict()
+_admin_failures_lock = Lock()
+
+
+def _admin_key_matches(candidate, expected: str) -> bool:
+    if candidate is None:
+        return False  # Signed requests do not attempt admin authentication.
+    identity = CALLER_ID.get()
+    now = time.monotonic()
+    with _admin_failures_lock:
+        if identity:
+            until, count = _admin_failures.get(identity, (now + 60, 0))
+            if now >= until:
+                until, count = now + 60, 0
+            if count >= 5:
+                return False
+        matches = isinstance(candidate, str) and hmac.compare_digest(
+            candidate.encode(), expected.encode()
+        )
+        if identity:
+            _admin_failures.pop(identity, None)
+            if not matches:
+                if len(_admin_failures) >= 4096:
+                    _admin_failures.popitem(last=False)
+                _admin_failures[identity] = (until, count + 1)
+    if not matches:
+        logging.getLogger(__name__).warning("Admin authentication failed")
+    return matches
+
+
 def require_admin_access(func):
     """
     Admin access control decorator:
@@ -476,16 +545,19 @@ def require_admin_access(func):
 
     @wraps(func)
     def wrapper(*args, **kwargs):
-        is_hosted = os.getenv("VITE_IS_HOSTED") == "true"
+        is_hosted = caller_providers_restricted()
         admin_api_key = os.getenv("ADMIN_API_KEY")
 
         # If admin key is configured, check it (works in all modes including hosted)
         if admin_api_key:
             request_key = kwargs.get("admin_key")
-            if request_key == admin_api_key:
+            if _admin_key_matches(request_key, admin_api_key):
                 # Valid admin key - proceed
                 return func(*args, **kwargs)
-            # Invalid key in any mode
+            if request_key is None:
+                logging.getLogger(__name__).warning(
+                    "Missing admin credential for %s", func.__name__
+                )
             raise JSONRPCError(
                 code=-32000,
                 message="Invalid or missing admin key",
@@ -502,6 +574,20 @@ def require_admin_access(func):
             )
 
         # Local dev = open access
+        return func(*args, **kwargs)
+
+    return wrapper
+
+
+def local_only(func):
+    """Restrict backend configuration and diagnostics to local development."""
+
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        if caller_providers_restricted():
+            raise JSONRPCError(
+                code=-32000, message="Operation not available in hosted mode"
+            )
         return func(*args, **kwargs)
 
     return wrapper
@@ -666,6 +752,27 @@ async def get_providers_and_models(
     llm_provider_registry: LLMProviderRegistry,
     genvm_manager: GenVMManager,
 ) -> list[dict]:
+    if caller_providers_restricted():
+        # Public inventory is deployment metadata, never a paid connectivity test.
+        inventory = []
+        for index, preset in enumerate(hosted_models().values(), start=1):
+            configured = bool(
+                os.getenv(preset.plugin_config.get("api_key_env_var") or "")
+            )
+            inventory.append(
+                {
+                    "id": index,
+                    "provider": preset.provider,
+                    "model": preset.model,
+                    "plugin": preset.plugin,
+                    "config": {},
+                    "plugin_config": {},
+                    "is_default": True,
+                    "is_available": configured,
+                    "is_model_available": configured,
+                }
+            )
+        return inventory
     providers = await llm_provider_registry.get_all_dict()
     sem = asyncio.Semaphore(8)
 
@@ -681,7 +788,7 @@ async def get_providers_and_models(
     return providers
 
 
-@check_forbidden_method_in_hosted_studio
+@local_only
 def add_provider(session: Session, params: dict) -> int:
     """Add a provider using the request-scoped session."""
     llm_provider_registry = LLMProviderRegistry(session)
@@ -699,7 +806,7 @@ def add_provider(session: Session, params: dict) -> int:
     return llm_provider_registry.add(provider)
 
 
-@check_forbidden_method_in_hosted_studio
+@local_only
 def update_provider(session: Session, id: int, params: dict) -> None:
     """Update a provider using the request-scoped session."""
     llm_provider_registry = LLMProviderRegistry(session)
@@ -723,7 +830,7 @@ def delete_provider(session: Session, id: int) -> None:
     llm_provider_registry.delete(id)
 
 
-@check_forbidden_method_in_hosted_studio
+@local_only
 async def create_validator(
     session: Session,
     validators_manager: validators.Manager,
@@ -763,7 +870,7 @@ async def create_validator(
     )
 
 
-@check_forbidden_method_in_hosted_studio
+@local_only
 async def replace_validators(
     session: Session,
     validators_manager: validators.Manager,
@@ -809,7 +916,7 @@ async def replace_validators(
     )
 
 
-@check_forbidden_method_in_hosted_studio
+@local_only
 async def create_random_validator(
     session: Session,
     validators_manager: validators.Manager,
@@ -828,7 +935,7 @@ async def create_random_validator(
     )[0]
 
 
-@check_forbidden_method_in_hosted_studio
+@local_only
 async def create_random_validators(
     session: Session,
     validators_manager: validators.Manager,
@@ -871,7 +978,7 @@ async def create_random_validators(
     return response
 
 
-@check_forbidden_method_in_hosted_studio
+@local_only
 async def update_validator(
     session: Session,
     validators_manager: validators.Manager,
@@ -933,15 +1040,26 @@ async def delete_all_validators(
     return validators_manager.registry.get_all_validators()
 
 
+def _public_validator(validator):
+    if not validator or not caller_providers_restricted():
+        return validator
+    return {**validator, "config": {}, "plugin_config": {}}
+
+
 def get_all_validators(validators_registry: ValidatorsRegistry) -> list:
-    return validators_registry.get_all_validators(include_private_key=False)
+    return [
+        _public_validator(v)
+        for v in validators_registry.get_all_validators(include_private_key=False)
+    ]
 
 
 def get_validator(
     validators_registry: ValidatorsRegistry, validator_address: str
 ) -> dict:
-    return validators_registry.get_validator(
-        validator_address=validator_address, include_private_key=False
+    return _public_validator(
+        validators_registry.get_validator(
+            validator_address=validator_address, include_private_key=False
+        )
     )
 
 
@@ -964,6 +1082,7 @@ def get_contract_deployer(session: Session, contract_address: str) -> str | None
             Transactions.type == TransactionType.DEPLOY_CONTRACT.value,
             Transactions.status == TransactionStatus.FINALIZED,
         )
+        .order_by(Transactions.queue_order.asc())
         .first()
     )
 
@@ -971,7 +1090,7 @@ def get_contract_deployer(session: Session, contract_address: str) -> str | None
 
 
 def get_contract_nonce(session: Session, contract_address: str) -> int:
-    """Get contract nonce (tx count TO this contract) for upgrade signatures."""
+    """Versioned signatures count upgrades only. Preserve legacy nonce semantics."""
     from backend.database_handler.models import Transactions
 
     try:
@@ -979,12 +1098,14 @@ def get_contract_nonce(session: Session, contract_address: str) -> int:
     except (ValueError, TypeError):
         checksum_address = contract_address
 
-    count = (
-        session.query(Transactions)
-        .filter(Transactions.to_address == checksum_address)
-        .count()
+    query = session.query(Transactions).filter(
+        Transactions.to_address == checksum_address
     )
-    return count
+    if os.getenv("STUDIO_SIGNING_DOMAIN"):
+        query = query.filter(
+            Transactions.type == TransactionType.UPGRADE_CONTRACT.value
+        )
+    return query.count()
 
 
 def admin_upgrade_contract_code(
@@ -1030,19 +1151,23 @@ def admin_upgrade_contract_code(
     except (ValueError, TypeError):
         pass  # Keep original if invalid - will fail later validation
 
-    is_hosted = os.getenv("VITE_IS_HOSTED") == "true"
+    is_hosted = caller_providers_restricted()
     admin_api_key = os.getenv("ADMIN_API_KEY")
 
     # Check if authorization is needed (hosted or self-hosted with key configured)
     needs_auth = is_hosted or admin_api_key
 
     if needs_auth:
-        # Option 1: Admin key grants full access to ANY contract
-        if admin_api_key and admin_key == admin_api_key:
-            pass  # Authorized - proceed with upgrade
-
-        # Option 2: Signature from deployer grants access to own contracts
-        elif signature:
+        admin = bool(admin_api_key and _admin_key_matches(admin_key, admin_api_key))
+        if (admin_key is not None and not admin) or (not admin and not signature):
+            raise JSONRPCError(code=-32000, message="Upgrade authorization required")
+        if os.getenv("STUDIO_SIGNING_DOMAIN"):
+            # Serialize nonce reads until commit. Ordinary contract calls do not
+            # change the upgrade count and cannot invalidate a pending signature.
+            session.query(CurrentState.id).filter_by(
+                id=contract_address
+            ).with_for_update().one_or_none()
+        if not admin:
             try:
                 tx_count = get_contract_nonce(session, contract_address)
 
@@ -1050,7 +1175,8 @@ def admin_upgrade_contract_code(
                 new_code_hash = Web3.keccak(text=new_code)
                 tx_count_bytes = tx_count.to_bytes(32, byteorder="big")
                 message_hash = Web3.keccak(
-                    Web3.to_bytes(hexstr=contract_address)
+                    _signature_prefix("upgrade")
+                    + Web3.to_bytes(hexstr=contract_address)
                     + tx_count_bytes
                     + new_code_hash
                 )
@@ -1059,32 +1185,14 @@ def admin_upgrade_contract_code(
 
                 # Verify signer is deployer
                 deployer = get_contract_deployer(session, contract_address)
-                if not deployer:
-                    raise NotFoundError(
-                        message="Contract not found",
-                        data={"contract_address": contract_address},
-                    )
-                if signer.lower() != deployer.lower():
-                    raise JSONRPCError(
-                        code=-32000,
-                        message="Only contract deployer can upgrade",
-                        data={"signer": signer, "deployer": deployer},
-                    )
-            except JSONRPCError:
-                raise
-            except Exception as e:
+            except (ValueError, TypeError, OverflowError):
                 raise JSONRPCError(
-                    code=-32000,
-                    message=f"Invalid signature: {e!s}",
-                    data={},
-                ) from e
-
-        else:
-            raise JSONRPCError(
-                code=-32000,
-                message="Upgrade requires admin key or deployer signature",
-                data={},
-            )
+                    code=-32000, message="Upgrade authorization required"
+                ) from None
+            if not deployer or signer.lower() != deployer.lower():
+                raise JSONRPCError(
+                    code=-32000, message="Upgrade authorization required"
+                )
 
     # Validate new code is not empty
     if not new_code or not new_code.strip():
@@ -1192,7 +1300,7 @@ def cancel_transaction(
             data={"transaction_hash": transaction_hash},
         )
 
-    is_hosted = os.getenv("VITE_IS_HOSTED") == "true"
+    is_hosted = caller_providers_restricted()
     admin_api_key = os.getenv("ADMIN_API_KEY")
 
     # Check if authorization is needed (hosted or self-hosted with key configured)
@@ -1200,7 +1308,7 @@ def cancel_transaction(
 
     if needs_auth:
         # Option 1: Admin key grants full access to ANY transaction
-        if admin_api_key and admin_key == admin_api_key:
+        if admin_api_key and _admin_key_matches(admin_key, admin_api_key):
             pass  # Authorized - proceed with cancel
 
         # Option 2: Signature from tx sender grants access to own transactions
@@ -1216,7 +1324,9 @@ def cancel_transaction(
                 # Message: keccak256("cancel_transaction" + tx_hash_bytes)
                 # tx_hash is unique, so no nonce needed for replay protection
                 message_hash = Web3.keccak(
-                    b"cancel_transaction" + Web3.to_bytes(hexstr=transaction_hash)
+                    _signature_prefix("cancel")
+                    + b"cancel_transaction"
+                    + Web3.to_bytes(hexstr=transaction_hash)
                 )
                 message = encode_defunct(primitive=message_hash)
                 signer = Account.recover_message(message, signature=signature)
@@ -1320,10 +1430,11 @@ async def get_contract_schema(
         contract_snapshot_factory=None,
         manager=genvm_manager,
     )
-    schema = await node.get_contract_schema(
-        base64.b64decode(code_b64),
-        genvm_executor_selector=contract_snapshot.genvm_executor_selector,
-    )
+    async with _admit_genvm_call("gen_getContractSchema", contract_address):
+        schema = await node.get_contract_schema(
+            base64.b64decode(code_b64),
+            genvm_executor_selector=contract_snapshot.genvm_executor_selector,
+        )
     return json.loads(schema)
 
 
@@ -1358,7 +1469,8 @@ async def get_contract_schema_for_code(
             "Contract code is not hex-encoded, treating as UTF-8 string",
         )
         contract_code = contract_code_hex.encode("utf-8")
-    schema = await node.get_contract_schema(contract_code)
+    async with _admit_genvm_call("gen_getContractSchemaForCode", None):
+        schema = await node.get_contract_schema(contract_code)
     return json.loads(schema)
 
 
@@ -1408,18 +1520,18 @@ async def _execute_call_with_snapshot(
                 )
             except ValueError as e:
                 raise JSONRPCError(code=-32602, message=str(e), data={}) from e
-            account = accounts_manager.create_new_account()
+            account = Account.create()
             virtual_validators.append(
                 Validator(
                     address=account.address,
-                    private_key=account.key,
+                    private_key=account.key.to_0x_hex(),
                     stake=validator.stake,
                     llmprovider=llm_provider,
                 )
             )
     else:
         # Fallback to old behavior for backward compatibility
-        sim_config = params.get("sim_config", {})
+        sim_config = params.get("sim_config") or {}
         provider = sim_config.get("provider")
         model = sim_config.get("model")
 
@@ -1434,11 +1546,11 @@ async def _execute_call_with_snapshot(
                 )
             except ValueError as e:
                 raise JSONRPCError(code=-32602, message=str(e), data={}) from e
-            account = accounts_manager.create_new_account()
+            account = Account.create()
             virtual_validators.append(
                 Validator(
                     address=account.address,
-                    private_key=account.key,
+                    private_key=account.key.to_0x_hex(),
                     stake=0,
                     llmprovider=llm_provider,
                 )
@@ -1558,6 +1670,8 @@ def sim_lint_contract(source_code: str, filename: str = "contract.py") -> dict:
     """
     from backend.protocol_rpc.contract_linter import ContractLinter
 
+    if caller_providers_restricted() and len(source_code.encode()) > 512 * 1024:
+        raise InvalidParams(message="Contract source exceeds the lint size limit")
     linter = ContractLinter()
     return linter.lint_contract(source_code, filename)
 
@@ -2601,15 +2715,19 @@ def _validate_genvm_executor_selector(sim_config: dict | None) -> None:
         )
 
 
-def _validate_sim_config_validators(sim_config: dict | None) -> None:
+def _validate_sim_config_validators(
+    sim_config: dict | None, *, transaction: bool = False
+) -> None:
     """Reject sim_config validators before any of them reaches the LLM module"""
-    if not sim_config:
+    if sim_config is None:
         return
     if not isinstance(sim_config, dict):
         raise JSONRPCError(code=-32602, message="sim_config must be an object")
-    if not sim_config.get("validators"):
-        return
-    validators_config = sim_config["validators"]
+    validators_config = sim_config.get("validators", [])
+    try:
+        check_sim_validators(validators_config, transaction=transaction)
+    except ValueError as exc:
+        raise InvalidParams(message=str(exc)) from exc
     if not isinstance(validators_config, list) or not all(
         isinstance(v, dict) for v in validators_config
     ):
@@ -3135,7 +3253,7 @@ def _send_raw_transaction_impl(
 ) -> str:
     """Persist a raw transaction using a request-scoped session."""
     _validate_genvm_executor_selector(sim_config)
-    _validate_sim_config_validators(sim_config)
+    _validate_sim_config_validators(sim_config, transaction=True)
 
     accounts_manager = AccountsManager(session)
     transactions_processor = TransactionsProcessor(session)
@@ -3151,7 +3269,7 @@ def _send_raw_transaction_impl(
         raise InvalidTransactionError("Invalid transaction data")
 
     transaction_chain_id = getattr(decoded_rollup_transaction, "chain_id", None)
-    if (
+    if (transaction_chain_id is None and caller_providers_restricted()) or (
         transaction_chain_id is not None
         and int(transaction_chain_id) != get_simulator_chain_id()
     ):
@@ -3924,6 +4042,7 @@ def update_transaction_status(
     return _sanitize_rpc_private_keys(updated_transaction)
 
 
+@local_only
 def dev_get_pool_status(sqlalchemy_db) -> dict:
     """
     Development endpoint to monitor database connection pool status.
@@ -4146,7 +4265,7 @@ def admin_create_api_key(
     key_hash = hashlib.sha256(raw_key.encode()).hexdigest()
 
     api_key = ApiKey(
-        key_prefix=raw_key[:8],
+        key_prefix=raw_key[:20],
         key_hash=key_hash,
         tier_id=tier.id,
         is_active=True,
@@ -4157,7 +4276,7 @@ def admin_create_api_key(
     return {
         "id": api_key.id,
         "api_key": raw_key,
-        "key_prefix": raw_key[:8],
+        "key_prefix": raw_key[:20],
         "tier": tier_name,
         "description": description,
     }
@@ -4169,16 +4288,19 @@ async def admin_deactivate_api_key(
     key_prefix: str,
     rate_limiter: Any = None,
     admin_key: str = None,
+    api_key_id: int | None = None,
 ) -> dict:
     from backend.database_handler.models import ApiKey
 
-    api_key = (
-        session.query(ApiKey).filter_by(key_prefix=key_prefix, is_active=True).first()
-    )
+    query = session.query(ApiKey).filter_by(key_prefix=key_prefix, is_active=True)
+    if api_key_id is not None:
+        query = query.filter_by(id=api_key_id)
+    matches = query.limit(2).all()
+    if len(matches) > 1:
+        raise InvalidParams(message="Ambiguous key prefix. Supply api_key_id")
+    api_key = matches[0] if matches else None
     if not api_key:
-        raise NotFoundError(
-            message=f"Active API key with prefix {key_prefix} not found"
-        )
+        raise NotFoundError(message="Active API key not found")
 
     api_key.is_active = False
     session.flush()

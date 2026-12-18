@@ -26,16 +26,21 @@ export class RpcClient implements IRpcClient {
     // WebSocket session ID is only meaningful on Studio (no WS on testnets).
     if (networkStore.isStudio) {
       const webSocketClient = useWebSocketClient();
-      await new Promise<void>((resolve) => {
-        if (webSocketClient.connected) {
-          resolve();
-        } else {
-          webSocketClient.on('connect', () => {
+      if (!webSocketClient.connected) {
+        // RPC should still work if the optional event stream is unavailable.
+        await new Promise<void>((resolve) => {
+          const finish = () => {
+            clearTimeout(timer);
+            webSocketClient.off('connect', finish);
+            webSocketClient.off('disconnect', finish);
             resolve();
-          });
-        }
-      });
-      headers['x-session-id'] = webSocketClient.id ?? '';
+          };
+          const timer = setTimeout(finish, 1500);
+          webSocketClient.on('connect', finish);
+          webSocketClient.on('disconnect', finish);
+        });
+      }
+      if (webSocketClient.id) headers['x-session-id'] = webSocketClient.id;
     }
 
     const data = {

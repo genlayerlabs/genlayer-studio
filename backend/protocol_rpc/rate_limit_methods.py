@@ -30,10 +30,19 @@ from __future__ import annotations
 import json
 from typing import Any
 
-# Bodies larger than this are not parsed for classification — they are charged
+# Bodies larger than this are never cheap. They are charged
 # to the standard bucket. A cheap read is a handful of bytes; anything this
 # large is a contract deployment or a batch, neither of which is cheap.
 MAX_CLASSIFY_BODY_BYTES = 64 * 1024
+MAX_BATCH_SIZE = 100
+# Reserve additional units for compiler and schema work, even inside a batch.
+_EXPENSIVE_METHODS = {"gen_getContractSchemaForCode", "sim_lintContract"}
+
+
+def _call_cost(call: Any) -> int:
+    method = call.get("method") if isinstance(call, dict) else None
+    return 3 if isinstance(method, str) and method in _EXPENSIVE_METHODS else 1
+
 
 CHEAP_READ_METHODS = frozenset(
     {
@@ -89,20 +98,24 @@ def is_cheap_read_payload(raw_body: bytes) -> bool:
     single expensive call — is reported as *not* cheap, so uncertainty charges
     the stricter bucket rather than the looser one.
     """
-    if not raw_body or len(raw_body) > MAX_CLASSIFY_BODY_BYTES:
-        return False
+    return classify_rpc_body(raw_body)[0]
 
+
+def classify_rpc_body(raw_body: bytes) -> tuple[bool, int]:
+    """Classify once and charge each batch member to the strictest bucket."""
+    if not raw_body:
+        return False, 1
+    oversized = len(raw_body) > MAX_CLASSIFY_BODY_BYTES
     try:
         payload = json.loads(raw_body)
-    except (ValueError, UnicodeDecodeError):
-        return False
-
+    except (ValueError, RecursionError):
+        return False, 1
     if isinstance(payload, list):
-        # A batch is only cheap if every member is. An empty batch is invalid
-        # JSON-RPC and is charged normally.
-        return bool(payload) and all(_is_cheap_call(call) for call in payload)
-
-    return _is_cheap_call(payload)
+        cheap = (
+            not oversized and bool(payload) and all(_is_cheap_call(c) for c in payload)
+        )
+        return cheap, max(1, sum(_call_cost(c) for c in payload[:MAX_BATCH_SIZE]))
+    return not oversized and _is_cheap_call(payload), _call_cost(payload)
 
 
 def _is_cheap_call(call: Any) -> bool:

@@ -3,10 +3,7 @@
 
 The `unsafe` level enables `:latest` and `:test` runner version aliases
 in the genvm executor. Those aliases float across deploys and break
-determinism, so prd must have them disabled. The gate defaults to true
-(dev/stg keeps the convenience via `unsafe`) but prd manifests should
-set GENVM_DEBUG_MODE=false, which drops to the consensus-safe `safe`
-level so the aliases fail fast.
+determinism, so the safe level is the default.
 """
 
 import importlib
@@ -26,10 +23,9 @@ def base_module():
     return base
 
 
-def test_debug_mode_enabled_by_default(monkeypatch, base_module):
-    """Unset env var → 'unsafe' (dev/stg convenience: aliases + capture)."""
+def test_debug_mode_disabled_by_default(monkeypatch, base_module):
     monkeypatch.delenv("GENVM_DEBUG_MODE", raising=False)
-    assert base_module._genvm_debug_mode() == "unsafe"
+    assert base_module._genvm_debug_mode() == "safe"
 
 
 def test_debug_mode_enabled_when_true(monkeypatch, base_module):

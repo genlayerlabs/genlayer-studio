@@ -20,6 +20,13 @@ class EventScope(Enum):
 
 
 def show_validator_private_keys_in_logs() -> bool:
+    if os.getenv("VITE_IS_HOSTED", "").strip().lower() in {
+        "true",
+        "yes",
+        "on",
+        "1",
+    } or os.getenv("ADMIN_API_KEY"):
+        return False
     return os.getenv("SHOW_VALIDATOR_PRIVATE_KEYS_IN_LOGS", "").lower() in {
         "1",
         "true",
@@ -45,6 +52,15 @@ def sanitize_log_data(value: Any) -> Any:
             key: sanitize_log_data(item)
             for key, item in value.items()
             if not _is_private_key_field(key)
+            and key
+            not in {
+                "host_data",
+                "custom_plugin_data",
+                "custom_key",
+                "admin_key",
+                "api_key",
+                "traceback",
+            }
         }
 
     if isinstance(value, list):

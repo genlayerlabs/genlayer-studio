@@ -1,3 +1,4 @@
+import { saveAccounts } from '@/utils/accountVault';
 import type { ContractFile, DeployedContract, TransactionItem } from '@/types';
 import { type PiniaPluginContext } from 'pinia';
 import { useDb, useFileName } from '@/hooks';
@@ -170,14 +171,7 @@ export function persistStorePlugin(context: PiniaPluginContext): void {
           case 'disconnectExternalWallet':
           case 'updateExternalWalletAddress':
           case 'setCurrentAccount':
-            localStorage.setItem(
-              'accountsStore.accounts',
-              JSON.stringify(toRaw(store.accounts)),
-            );
-            localStorage.setItem(
-              'accountsStore.currentAccount',
-              JSON.stringify(toRaw(store.selectedAccount)),
-            );
+            await saveAccounts(store.accounts, store.selectedAccount);
             break;
           default:
             break;
