@@ -89,23 +89,17 @@ class RPCHandler:
             return JSONRPCResponse(jsonrpc="2.0", result=result, id=request.id)
 
         except JSONRPCError as e:
-            print(f"FastAPI RPC Handler JSONRPCError: {e}")
             return JSONRPCResponse(
                 jsonrpc="2.0",
                 error={"code": e.code, "message": e.message, "data": e.data},
                 id=request.id,
             )
         except Exception as e:
-            import traceback
-
-            print(f"FastAPI RPC Handler Exception: {e}")
-            print(f"Traceback: {traceback.format_exc()}")
             return JSONRPCResponse(
                 jsonrpc="2.0",
                 error={
                     "code": -32603,
                     "message": str(e),
-                    "data": {"traceback": traceback.format_exc()},
                 },
                 id=request.id,
             )

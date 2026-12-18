@@ -6,6 +6,7 @@ import json
 import re
 import time
 import eth_utils
+import hmac
 import logging
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -37,6 +38,7 @@ from backend.rollup.consensus_service import ConsensusService
 from backend.database_handler.models import Base, TransactionStatus
 from backend.domain.types import LLMProvider, Validator, TransactionType, SimConfig
 from backend.node.create_nodes.providers import (
+    caller_providers_restricted,
     get_default_provider_for,
     provider_for_sim_validator,
     validate_provider,
@@ -466,6 +468,13 @@ def sim_estimate_message_reveal_gas(
 
 
 ####### ADMIN ACCESS CONTROL #######
+def _admin_key_matches(candidate, expected: str) -> bool:
+    """Compare admin credentials in constant time."""
+    if not isinstance(candidate, str):
+        return False
+    return hmac.compare_digest(candidate.encode(), expected.encode())
+
+
 def require_admin_access(func):
     """
     Admin access control decorator:
@@ -482,7 +491,7 @@ def require_admin_access(func):
         # If admin key is configured, check it (works in all modes including hosted)
         if admin_api_key:
             request_key = kwargs.get("admin_key")
-            if request_key == admin_api_key:
+            if _admin_key_matches(request_key, admin_api_key):
                 # Valid admin key - proceed
                 return func(*args, **kwargs)
             # Invalid key in any mode
@@ -1038,7 +1047,7 @@ def admin_upgrade_contract_code(
 
     if needs_auth:
         # Option 1: Admin key grants full access to ANY contract
-        if admin_api_key and admin_key == admin_api_key:
+        if admin_api_key and _admin_key_matches(admin_key, admin_api_key):
             pass  # Authorized - proceed with upgrade
 
         # Option 2: Signature from deployer grants access to own contracts
@@ -1200,7 +1209,7 @@ def cancel_transaction(
 
     if needs_auth:
         # Option 1: Admin key grants full access to ANY transaction
-        if admin_api_key and admin_key == admin_api_key:
+        if admin_api_key and _admin_key_matches(admin_key, admin_api_key):
             pass  # Authorized - proceed with cancel
 
         # Option 2: Signature from tx sender grants access to own transactions
@@ -1558,6 +1567,8 @@ def sim_lint_contract(source_code: str, filename: str = "contract.py") -> dict:
     """
     from backend.protocol_rpc.contract_linter import ContractLinter
 
+    if caller_providers_restricted() and len(source_code.encode()) > 512 * 1024:
+        raise InvalidParams(message="Contract source exceeds the lint size limit")
     linter = ContractLinter()
     return linter.lint_contract(source_code, filename)
 
