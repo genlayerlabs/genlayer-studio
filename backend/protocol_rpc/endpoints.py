@@ -38,6 +38,7 @@ from backend.database_handler.models import Base, TransactionStatus
 from backend.domain.types import LLMProvider, Validator, TransactionType, SimConfig
 from backend.node.create_nodes.providers import (
     get_default_provider_for,
+    provider_for_sim_validator,
     validate_provider,
 )
 from backend.protocol_rpc.message_handler.base import (
@@ -1387,6 +1388,7 @@ async def _execute_call_with_snapshot(
     params: dict,
 ):
     """Common logic for gen_call and sim_call"""
+    _validate_sim_config_validators(params.get("sim_config"))
     sim_config_obj = None
     if "sim_config" in params and params["sim_config"]:
         sim_config_obj = SimConfig.from_dict(params["sim_config"])
@@ -1396,23 +1398,14 @@ async def _execute_call_with_snapshot(
     # Use sim_config_obj if provided
     if sim_config_obj and sim_config_obj.validators:
         for validator in sim_config_obj.validators:
-            provider = validator.provider
-            model = validator.model
-            config = validator.config
-            plugin = validator.plugin
-            plugin_config = validator.plugin_config
             try:
-                if config is None or plugin is None or plugin_config is None:
-                    llm_provider = get_default_provider_for(provider, model)
-                else:
-                    llm_provider = LLMProvider(
-                        provider=provider,
-                        model=model,
-                        config=config,
-                        plugin=plugin,
-                        plugin_config=plugin_config,
-                    )
-                    validate_provider(llm_provider)
+                llm_provider = provider_for_sim_validator(
+                    validator.provider,
+                    validator.model,
+                    validator.config,
+                    validator.plugin,
+                    validator.plugin_config,
+                )
             except ValueError as e:
                 raise JSONRPCError(code=-32602, message=str(e), data={}) from e
             account = accounts_manager.create_new_account()
@@ -1431,22 +1424,14 @@ async def _execute_call_with_snapshot(
         model = sim_config.get("model")
 
         if provider is not None and model is not None:
-            config = sim_config.get("config")
-            plugin = sim_config.get("plugin")
-            plugin_config = sim_config.get("plugin_config")
-
             try:
-                if config is None or plugin is None or plugin_config is None:
-                    llm_provider = get_default_provider_for(provider, model)
-                else:
-                    llm_provider = LLMProvider(
-                        provider=provider,
-                        model=model,
-                        config=config,
-                        plugin=plugin,
-                        plugin_config=plugin_config,
-                    )
-                    validate_provider(llm_provider)
+                llm_provider = provider_for_sim_validator(
+                    provider,
+                    model,
+                    sim_config.get("config"),
+                    sim_config.get("plugin"),
+                    sim_config.get("plugin_config"),
+                )
             except ValueError as e:
                 raise JSONRPCError(code=-32602, message=str(e), data={}) from e
             account = accounts_manager.create_new_account()
@@ -2616,6 +2601,34 @@ def _validate_genvm_executor_selector(sim_config: dict | None) -> None:
         )
 
 
+def _validate_sim_config_validators(sim_config: dict | None) -> None:
+    """Reject sim_config validators before any of them reaches the LLM module"""
+    if not sim_config:
+        return
+    if not isinstance(sim_config, dict):
+        raise JSONRPCError(code=-32602, message="sim_config must be an object")
+    if not sim_config.get("validators"):
+        return
+    validators_config = sim_config["validators"]
+    if not isinstance(validators_config, list) or not all(
+        isinstance(v, dict) for v in validators_config
+    ):
+        raise JSONRPCError(
+            code=-32602, message="sim_config.validators must be a list of objects"
+        )
+    for validator in validators_config:
+        try:
+            provider_for_sim_validator(
+                validator.get("provider"),
+                validator.get("model"),
+                validator.get("config"),
+                validator.get("plugin"),
+                validator.get("plugin_config"),
+            )
+        except ValueError as e:
+            raise JSONRPCError(code=-32602, message=str(e), data={}) from e
+
+
 def _reject_genvm_executor_selector_unless_deploy(
     sim_config: dict | None, *, is_deploy: bool
 ) -> None:
@@ -3122,6 +3135,7 @@ def _send_raw_transaction_impl(
 ) -> str:
     """Persist a raw transaction using a request-scoped session."""
     _validate_genvm_executor_selector(sim_config)
+    _validate_sim_config_validators(sim_config)
 
     accounts_manager = AccountsManager(session)
     transactions_processor = TransactionsProcessor(session)
