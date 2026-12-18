@@ -61,11 +61,35 @@ def install_log_redaction() -> None:
     logging.getLogger().addFilter(log_filter)
 
 
+# Fields whose value is a credential, or carries one, whatever its shape.
+_SECRET_FIELDS = frozenset(
+    {
+        "admin_key",
+        "api_key",
+        "x_api_key",
+        "private_key",
+        "password",
+        "authorization",
+        "cookie",
+        "cookies",
+        "host_data",
+        "custom_plugin_data",
+    }
+)
+
+
 def _scrub(node: Any) -> Any:
     if isinstance(node, str):
         return redact_api_keys(node)
     if isinstance(node, dict):
-        return {k: _scrub(v) for k, v in node.items()}
+        return {
+            k: (
+                "[REDACTED]"
+                if str(k).lower().replace("-", "_") in _SECRET_FIELDS
+                else _scrub(v)
+            )
+            for k, v in node.items()
+        }
     if isinstance(node, list):
         return [_scrub(v) for v in node]
     return node
