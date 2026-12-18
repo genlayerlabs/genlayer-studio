@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-import traceback
+import logging
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -266,7 +266,6 @@ class RPCEndpointManager:
                 return response
             except JSONRPCError as exc:
                 if should_log and definition.log_policy.log_failure:
-                    stack_trace = traceback.format_exc()
                     session_logger.send_message(
                         LogEvent(
                             name="endpoint_error",
@@ -277,7 +276,6 @@ class RPCEndpointManager:
                                 "method": request.method,
                                 "code": exc.code,
                                 "error_data": getattr(exc, "data", None),
-                                "traceback": stack_trace,
                             },
                             account_address=account_address,
                             client_session_id=client_session_id,
@@ -295,15 +293,17 @@ class RPCEndpointManager:
                 )
             except Exception as exc:  # pragma: no cover - safety net
                 if should_log and definition.log_policy.log_failure:
-                    stack_trace = traceback.format_exc()
-                    print(f"Unexpected error in {request.method}:\n{stack_trace}")
+                    # Tracebacks stay in server logs; clients only get the message.
+                    logging.getLogger(__name__).exception(
+                        "Unexpected error in %s", request.method
+                    )
                     session_logger.send_message(
                         LogEvent(
                             name="endpoint_error",
                             type=EventType.ERROR,
                             scope=EventScope.RPC,
                             message=f"Unexpected error in {request.method}: {exc}",
-                            data={"method": request.method, "traceback": stack_trace},
+                            data={"method": request.method},
                             account_address=account_address,
                             client_session_id=client_session_id,
                             transaction_hash=transaction_hash,
