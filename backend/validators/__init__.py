@@ -12,6 +12,7 @@ import random
 from copy import deepcopy
 
 import backend.database_handler.validators_registry as vr
+from backend.node.create_nodes.providers import caller_providers_restricted
 from sqlalchemy.orm import Session
 
 import backend.domain.types as domain
@@ -160,6 +161,56 @@ class Snapshot:
 from backend.node.base import LLMConfig, Manager as GenVMManager
 
 
+class NoActiveValidator(ValueError):
+    """The deployment has no free active validator for a requested model."""
+
+
+def _select_active_nodes(
+    active: Snapshot, requested: list[domain.Validator]
+) -> Snapshot:
+    """Map each requested validator to a distinct active node of the same model."""
+    selected: list[SingleValidatorSnapshot] = []
+    used: set[str] = set()
+    for validator in requested:
+        spec = validator.llmprovider
+        node = next(
+            (
+                n
+                for n in active.nodes
+                if n.validator.address not in used
+                and n.validator.llmprovider.provider == spec.provider
+                and n.validator.llmprovider.model == spec.model
+            ),
+            None,
+        )
+        if node is None:
+            raise NoActiveValidator(
+                f"No active validator available for {spec.provider} and {spec.model}"
+            )
+        used.add(node.validator.address)
+        item = deepcopy(node)
+        for key in ("mock_response", "mock_web_response"):
+            if spec.plugin_config.get(key):
+                item.genvm_host_data[key] = deepcopy(spec.plugin_config[key])
+        selected.append(item)
+
+    # A fallback outside the selection would run a model the caller did not ask
+    # for, and the receipt could not attribute it.
+    chosen = [item.validator for item in selected]
+    for item in selected:
+        fallback = (
+            select_random_different_validator(item.validator, chosen)
+            if len(chosen) > 1
+            else None
+        )
+        item.validator.fallback_validator = fallback.address if fallback else None
+        if fallback:
+            item.genvm_host_data["fallback_llm_id"] = f"node-{fallback.address}"
+        else:
+            item.genvm_host_data.pop("fallback_llm_id", None)
+    return Snapshot(nodes=selected)
+
+
 def _registry_fingerprint(validators: list[dict]) -> str:
     """Return a stable identity for the validator configuration GenVM consumes."""
 
@@ -268,7 +319,15 @@ class Manager:
                 host_data["mock_web_response"] = val.llmprovider.plugin_config[
                     "mock_web_response"
                 ]
-            if val.llmprovider.plugin == "custom":
+            if val.llmprovider.plugin == "custom" and caller_providers_restricted():
+                # A shared deployment never resolves a credential into host data,
+                # which travels with the transaction and its receipts.
+                logger.error(
+                    f"Validator {val.address} uses the custom plugin, which is not "
+                    "supported on a shared deployment; its LLM calls will fail"
+                )
+                val.llmprovider.plugin = "openai-compatible"
+            elif val.llmprovider.plugin == "custom":
                 plugin_config = {
                     str(k): str(v) for k, v in val.llmprovider.plugin_config.items()
                 }
@@ -322,7 +381,24 @@ class Manager:
         yield snap
 
     @contextlib.asynccontextmanager
-    async def temporal_snapshot(self, validators: list[domain.Validator]):
+    async def temporal_snapshot(
+        self, validators: list[domain.Validator], *, fallback_to_pool: bool = False
+    ):
+        if caller_providers_restricted():
+            # A shared deployment serves every caller from one LLM module. Pick
+            # already loaded backends into a request-private snapshot instead of
+            # restarting that module with the caller's validators.
+            async with self.snapshot() as active:
+                try:
+                    selected = _select_active_nodes(active, validators)
+                except NoActiveValidator as exc:
+                    if not fallback_to_pool:
+                        raise
+                    logger.warning(f"{exc}; using the deployment's validator pool")
+                    selected = active
+                yield selected
+            return
+
         # Capture original snapshot while holding lock to avoid race condition
         async with self._restart_llm_lock:
             original_snapshot = deepcopy(self._cached_snapshot)

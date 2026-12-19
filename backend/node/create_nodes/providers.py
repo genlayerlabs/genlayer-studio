@@ -146,6 +146,70 @@ def _reject_templates(value, where: str) -> None:
             _reject_templates(v, where)
 
 
+def _binding(provider: LLMProvider) -> tuple:
+    plugin_config = provider.plugin_config or {}
+    return (
+        provider.provider,
+        provider.plugin,
+        plugin_config.get("api_url"),
+        plugin_config.get("api_key_env_var"),
+    )
+
+
+def _deployment_bindings() -> set[tuple]:
+    """Bindings the operator configured for this deployment's validator pool."""
+    raw = os.getenv("VALIDATORS_CONFIG_JSON")
+    if not raw:
+        return set()
+    try:
+        rows = json.loads(raw)
+    except ValueError:
+        return set()
+    bindings = set()
+    for row in rows if isinstance(rows, list) else []:
+        plugin_config = row.get("plugin_config") if isinstance(row, dict) else None
+        if not isinstance(plugin_config, dict) or not row.get("plugin"):
+            continue
+        binding = (
+            row.get("provider"),
+            row.get("plugin"),
+            plugin_config.get("api_url"),
+            plugin_config.get("api_key_env_var"),
+        )
+        if row["plugin"] != "custom" and not any("${" in str(v) for v in binding):
+            bindings.add(binding)
+    return bindings
+
+
+def validate_hosted_binding(provider: LLMProvider) -> None:
+    """
+    On a shared deployment a stored provider or validator may only pair an endpoint
+    with the API key variable registered for it, whoever asks: the backend resolves
+    that variable and sends it to that endpoint
+    """
+    if not caller_providers_restricted():
+        return
+    _reject_templates(
+        {
+            "provider": provider.provider,
+            "model": provider.model,
+            "plugin": provider.plugin,
+            "config": provider.config,
+            "plugin_config": {
+                k: v
+                for k, v in (provider.plugin_config or {}).items()
+                if k not in _SIM_MOCK_KEYS
+            },
+        },
+        "provider",
+    )
+    allowed = {_binding(p) for p in get_default_providers()} | _deployment_bindings()
+    if provider.plugin == "custom" or _binding(provider) not in allowed:
+        raise ValueError(
+            "Endpoint and API key variable do not match a registered provider"
+        )
+
+
 def provider_for_sim_validator(
     provider: str | None,
     model: str | None,
