@@ -28,6 +28,7 @@ from backend.protocol_rpc.contract_storage_quota import (
 from sqlalchemy import Table, text
 from sqlalchemy.orm import Session
 import backend.validators as validators
+from backend.protocol_rpc import admission_metrics
 
 from backend.database_handler.contract_snapshot import (
     ContractSnapshot,
@@ -131,6 +132,7 @@ from starlette.concurrency import run_in_threadpool
 # consensus/base.py; keep the RPC path bounded too.
 _GENVM_CONCURRENCY = int(os.environ.get("GENVM_MAX_CONCURRENT", "8"))
 _genvm_admission_semaphore = asyncio.Semaphore(_GENVM_CONCURRENCY)
+admission_metrics.capacity.set(_GENVM_CONCURRENCY)
 
 
 class _EvmExecutionReverted(Exception):
@@ -204,6 +206,7 @@ def _check_rate_limit(address: str) -> None:
 async def _admit_genvm_call(method: str, to_address: str | None):
     """Reject GenVM-backed RPC calls instead of queueing unlimited work."""
     if _genvm_admission_semaphore.locked():
+        admission_metrics.rejected.inc()
         _rate_limit_logger.warning(
             "GenVM at capacity (%s concurrent) - rejecting %s to %s",
             _GENVM_CONCURRENCY,
@@ -216,11 +219,9 @@ async def _admit_genvm_call(method: str, to_address: str | None):
             data={"retry_after_seconds": 2},
         )
 
-    await _genvm_admission_semaphore.acquire()
-    try:
-        yield
-    finally:
-        _genvm_admission_semaphore.release()
+    async with _genvm_admission_semaphore:
+        with admission_metrics.in_flight.track_inprogress():
+            yield
 
 
 def _gen_call_singleflight_key(params: dict) -> str | None:
