@@ -1611,7 +1611,7 @@ class ConsensusWorker:
                 # Use appropriate validators snapshot
                 if virtual_validators:
                     async with self.validators_manager.temporal_snapshot(
-                        virtual_validators
+                        virtual_validators, fallback_to_pool=True
                     ) as validators_snapshot:
                         await self.consensus_algorithm.exec_transaction(
                             transaction,
