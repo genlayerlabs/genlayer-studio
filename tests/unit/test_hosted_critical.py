@@ -1,5 +1,6 @@
 import asyncio
 import json
+from copy import deepcopy
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -158,3 +159,33 @@ async def test_hosted_never_resolves_a_credential_into_host_data(hosted, monkeyp
     )
     assert "test-provider-secret" not in repr(snap)
     assert "custom_plugin_data" not in snap.nodes[0].genvm_host_data
+
+
+@pytest.mark.asyncio
+async def test_hosted_simulation_keeps_fallbacks_inside_the_selection(hosted):
+    genvm = Mock(start_module=AsyncMock(), stop_module=AsyncMock(), llm_config_base={})
+    manager = Manager(Mock(), genvm)
+    other = get_default_provider_for("anthropic", "claude-sonnet-4-5")
+    manager.registry.get_all_validators = Mock(
+        return_value=[
+            Validator("0xa", 1, _provider()).to_dict(),
+            Validator("0xb", 1, other).to_dict(),
+        ]
+    )
+    await manager.restart()
+    async with manager.snapshot() as active:
+        assert active.nodes[0].genvm_host_data["fallback_llm_id"] == "node-0xb"
+
+    async with manager.temporal_snapshot([Validator("0x1", 1, _provider())]) as snap:
+        assert "fallback_llm_id" not in snap.nodes[0].genvm_host_data
+        assert snap.nodes[0].validator.fallback_validator is None
+
+    both = [Validator("0x1", 1, _provider()), Validator("0x2", 1, deepcopy(other))]
+    async with manager.temporal_snapshot(both) as snap:
+        links = {
+            n.validator.address: n.genvm_host_data["fallback_llm_id"]
+            for n in snap.nodes
+        }
+        assert links == {"0xa": "node-0xb", "0xb": "node-0xa"}
+    async with manager.snapshot() as active:
+        assert active.nodes[0].genvm_host_data["fallback_llm_id"] == "node-0xb"
