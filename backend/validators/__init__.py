@@ -193,6 +193,21 @@ def _select_active_nodes(
             if spec.plugin_config.get(key):
                 item.genvm_host_data[key] = deepcopy(spec.plugin_config[key])
         selected.append(item)
+
+    # A fallback outside the selection would run a model the caller did not ask
+    # for, and the receipt could not attribute it.
+    chosen = [item.validator for item in selected]
+    for item in selected:
+        fallback = (
+            select_random_different_validator(item.validator, chosen)
+            if len(chosen) > 1
+            else None
+        )
+        item.validator.fallback_validator = fallback.address if fallback else None
+        if fallback:
+            item.genvm_host_data["fallback_llm_id"] = f"node-{fallback.address}"
+        else:
+            item.genvm_host_data.pop("fallback_llm_id", None)
     return Snapshot(nodes=selected)
 
 
