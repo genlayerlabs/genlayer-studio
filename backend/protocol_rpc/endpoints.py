@@ -41,6 +41,7 @@ from backend.node.create_nodes.providers import (
     caller_providers_restricted,
     get_default_provider_for,
     provider_for_sim_validator,
+    validate_hosted_binding,
     validate_provider,
 )
 from backend.protocol_rpc.message_handler.base import (
@@ -690,6 +691,13 @@ async def get_providers_and_models(
     return providers
 
 
+def _require_hosted_binding(llm_provider: LLMProvider) -> None:
+    try:
+        validate_hosted_binding(llm_provider)
+    except ValueError as exc:
+        raise InvalidParams(message=str(exc)) from exc
+
+
 @check_forbidden_method_in_hosted_studio
 def add_provider(session: Session, params: dict) -> int:
     """Add a provider using the request-scoped session."""
@@ -704,6 +712,7 @@ def add_provider(session: Session, params: dict) -> int:
     )
 
     validate_provider(provider)
+    _require_hosted_binding(provider)
 
     return llm_provider_registry.add(provider)
 
@@ -721,6 +730,7 @@ def update_provider(session: Session, id: int, params: dict) -> None:
         plugin_config=params["plugin_config"],
     )
     validate_provider(provider)
+    _require_hosted_binding(provider)
 
     llm_provider_registry.update(id, provider)
 
@@ -757,6 +767,7 @@ async def create_validator(
             plugin_config=plugin_config,
         )
         validate_provider(llm_provider)
+    _require_hosted_binding(llm_provider)
 
     accounts_manager = AccountsManager(session)
 
@@ -802,6 +813,7 @@ async def replace_validators(
                 plugin_config=plugin_config,
             )
             validate_provider(llm_provider)
+        _require_hosted_binding(llm_provider)
 
         account = accounts_manager.create_new_account()
         replacement_validators.append(
@@ -912,6 +924,7 @@ async def update_validator(
             plugin_config=plugin_config,
         )
         validate_provider(llm_provider)
+    _require_hosted_binding(llm_provider)
 
     validator = Validator(
         address=validator_address,
@@ -1467,6 +1480,32 @@ async def _execute_call_with_snapshot(
     else:
         snapshot_func = validators_manager.snapshot
         args = []
+
+    try:
+        return await _call_with_snapshot_func(
+            snapshot_func,
+            args,
+            session,
+            accounts_manager,
+            genvm_manager,
+            msg_handler,
+            transactions_parser,
+            params,
+        )
+    except validators.NoActiveValidator as exc:
+        raise JSONRPCError(code=-32602, message=str(exc), data={}) from exc
+
+
+async def _call_with_snapshot_func(
+    snapshot_func,
+    args,
+    session,
+    accounts_manager,
+    genvm_manager,
+    msg_handler,
+    transactions_parser,
+    params,
+):
 
     async with snapshot_func(*args) as snapshot:
         if len(snapshot.nodes) == 0:
