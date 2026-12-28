@@ -23,7 +23,7 @@ from backend.protocol_rpc.fees import (
 )
 import backend.node.genvm.base as genvmbase
 import backend.node.genvm.origin.calldata as calldata
-from backend.node.genvm import chainforks
+from backend.node.genvm import chainforks, manager_auth
 from backend.node.genvm.executor_selection import (
     clamp_to_legacy_line_activation,
     legacy_executor_selector_for_code,
@@ -477,6 +477,11 @@ def _genvm_environment() -> dict[str, str] | None:
     return {k: v for k, v in os.environ.items() if k in allowed}
 
 
+def _manager_environment() -> dict[str, str]:
+    env = _genvm_environment()
+    return dict(os.environ) if env is None else env
+
+
 async def _check_genvm_install(genvm_root: Path) -> None:
     """Validate Studio's schedule against the installed GenVM before serving it."""
     proc = await asyncio.subprocess.create_subprocess_exec(
@@ -558,7 +563,10 @@ class Manager:
             "3999",
             "--die-with-parent",
             *chainforks.manager_args(),
-            env=_genvm_environment(),
+            env={
+                **_manager_environment(),
+                manager_auth.TOKEN_ENV: manager_auth.ensure_token(),
+            },
             stdin=asyncio.subprocess.DEVNULL,
             stdout=stream_target,
             stderr=stream_target,
@@ -570,7 +578,10 @@ class Manager:
 
         data = {"module_type": _MODULE_MAP[module_type]}
         async with aiohttp.request(
-            "POST", f"{self.url}/module/stop", json=data
+            "POST",
+            f"{self.url}/module/stop",
+            json=data,
+            headers=manager_auth.headers(),
         ) as resp:
             body = await resp.json()
             if resp.status != 200:
@@ -588,7 +599,10 @@ class Manager:
     ):
         data = {"module_type": _MODULE_MAP[module_type], "config": config, **extra}
         async with aiohttp.request(
-            "POST", f"{self.url}/module/start", json=data
+            "POST",
+            f"{self.url}/module/start",
+            json=data,
+            headers=manager_auth.headers(),
         ) as resp:
             body = await resp.json()
             if resp.status != 200:
@@ -614,11 +628,21 @@ class Manager:
                 "max_tokens": 300,
             }
 
+        # `configs` keeps the templates: it is logged below, the keys must not be
+        env = _manager_environment()
         data = {
-            "configs": configs,
+            "configs": [
+                {**config, "key": manager_auth.resolve_key(config["key"], env)}
+                for config in configs
+            ],
             "test_prompts": [prompt],
         }
-        async with aiohttp.request("POST", f"{self.url}/llm/check", json=data) as resp:
+        async with aiohttp.request(
+            "POST",
+            f"{self.url}/llm/check",
+            json=data,
+            headers=manager_auth.headers(),
+        ) as resp:
             body = await resp.json()
             if resp.status != 200:
                 self.logger.error("Failed to check llms", body=body, status=resp.status)

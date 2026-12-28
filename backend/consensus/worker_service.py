@@ -13,6 +13,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from dotenv import load_dotenv
 
+from backend.node.genvm import manager_auth
 from backend.consensus.worker import ConsensusWorker
 from backend.protocol_rpc.message_handler.redis_worker_handler import (
     RedisWorkerMessageHandler,
@@ -700,7 +701,10 @@ def health_check():
             )
             timeout_s = float(os.getenv("GENVM_MANAGER_HEALTH_TIMEOUT_SECONDS", "2"))
             try:
-                resp = urlopen(Request(status_url), timeout=timeout_s)
+                resp = urlopen(
+                    Request(status_url, headers=manager_auth.headers()),
+                    timeout=timeout_s,
+                )
                 if resp.status != 200:
                     _genvm_health_last_ok = False
                     _genvm_health_last_error = (

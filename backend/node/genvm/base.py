@@ -61,6 +61,7 @@ from .error_codes import (
     GenVMInternalError,
 )
 
+from . import manager_auth
 from .chainforks import GENVM_NETWORK
 
 GENVM_GASLESS_GAS_DATA: dict[str, str] = {
@@ -1118,6 +1119,7 @@ async def run_genvm_host(
                     async with base_host.ManagerClient(
                         manager_uri,
                         connect_timeout=ctx.get_manager_connect_timeout(),
+                        headers=manager_auth.headers(),
                     ) as manager_client:
                         res = await base_host.run_genvm(
                             host,
