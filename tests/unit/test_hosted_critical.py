@@ -249,11 +249,15 @@ def test_hosted_transactions_reject_caller_validators(
 
 @pytest.mark.parametrize(
     "sim_config",
-    [None, {}, {"validators": []}, {"genvm_datetime": "2026-01-01T00:00:00Z"}],
+    [
+        None,
+        {},
+        {"validators": []},
+        {"validators": None, "genvm_datetime": None},
+        {"validators": [], "genvm_datetime": None, "genvm_executor_selector": None},
+    ],
 )
-def test_hosted_transactions_without_caller_validators_proceed(
-    hosted, parser, sim_config
-):
+def test_hosted_transactions_with_unset_sim_config_proceed(hosted, parser, sim_config):
     with pytest.raises(_Admitted):
         _send(sim_config, parser)
 

@@ -13,6 +13,7 @@ import collections.abc
 import os
 import logging
 
+from backend.domain.sim_config_policy import executable_sim_config
 from backend.domain.types import Validator, Transaction, TransactionType
 from backend.protocol_rpc.message_handler.types import LogEvent, EventType, EventScope
 from backend.protocol_rpc.fees import (
@@ -755,7 +756,7 @@ class Node:
         assert transaction.from_address is not None
 
         # Override transaction timestamp
-        sim_config = transaction.sim_config
+        sim_config = executable_sim_config(transaction.sim_config)
         transaction_created_at = transaction.created_at
         if sim_config is not None and sim_config.genvm_datetime is not None:
             transaction_created_at = sim_config.genvm_datetime
