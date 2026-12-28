@@ -421,6 +421,11 @@ class RPCEndpointManager:
             call_kwargs = dict(values)
             if "msg_handler" in call_kwargs:
                 call_kwargs["msg_handler"] = session_logger
+            # FastAPI fills an omitted body parameter with the whole request body
+            # when it is the handler's only one.
+            for parameter in registered.user_parameters:
+                if parameter.default is not inspect.Parameter.empty:
+                    call_kwargs[parameter.name] = parameter.default
             call_kwargs.update(bound_arguments)
             if "msg_handler" in call_kwargs:
                 call_kwargs["msg_handler"] = session_logger

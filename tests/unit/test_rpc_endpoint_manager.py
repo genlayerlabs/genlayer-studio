@@ -309,6 +309,51 @@ async def test_client_cannot_set_the_api_key_through_params(monkeypatch):
     assert received == {}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params",
+    [["0xraw"], {"signed_rollup_transaction": "0xraw"}, ["0xraw", None]],
+)
+async def test_omitted_sim_config_reaches_the_handler_as_none(monkeypatch, params):
+    manager, request, received = _raw_transaction_manager(monkeypatch)
+
+    await manager.invoke(
+        JSONRPCRequest(method="eth_sendRawTransaction", params=params, id=1), request
+    )
+
+    assert received["sim_config"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params, message",
+    [
+        (["0xdead"], "Invalid transaction data"),
+        (["0xdead", {}], "Invalid transaction data"),
+        (
+            ["0xdead", {"genvm_datetime": "2030-01-01T00:00:00Z"}],
+            "sim_config.genvm_datetime is not allowed",
+        ),
+    ],
+)
+async def test_hosted_raw_transactions_through_rpc(monkeypatch, params, message):
+    admit = endpoints.send_raw_transaction
+    manager, request, _ = _raw_transaction_manager(monkeypatch)
+    monkeypatch.setattr(endpoints, "send_raw_transaction", admit)
+    monkeypatch.setenv("VITE_IS_HOSTED", "true")
+    parser = MagicMock()
+    parser.decode_signed_transaction.return_value = None
+    overrides = request.app.dependency_overrides
+    overrides[get_transactions_parser] = lambda: parser
+
+    response = await manager.invoke(
+        JSONRPCRequest(method="eth_sendRawTransaction", params=params, id=1), request
+    )
+
+    assert response.error["code"] == -32602
+    assert message in response.error["message"]
+
+
 USAGE_METHODS = ("admin_getApiKeyUsage", "admin_getApiKeyTransactions")
 ADMIN_SECRET = "admin-secret-value"
 
