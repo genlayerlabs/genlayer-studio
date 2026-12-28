@@ -36,6 +36,7 @@ from backend.database_handler.contract_snapshot import (
 from backend.database_handler.llm_providers import LLMProviderRegistry
 from backend.rollup.consensus_service import ConsensusService
 from backend.database_handler.models import Base, TransactionStatus
+from backend.domain.sim_config_policy import disallowed_sim_config_key
 from backend.domain.types import LLMProvider, Validator, TransactionType, SimConfig
 from backend.node.create_nodes.providers import (
     caller_providers_restricted,
@@ -2679,20 +2680,17 @@ def _validate_sim_config_validators(sim_config: dict | None) -> None:
             raise JSONRPCError(code=-32602, message=str(e), data={}) from e
 
 
-def _reject_caller_validators_on_shared_deployment(sim_config: dict | None) -> None:
-    """Persisted transactions on a shared deployment run on its own validators.
-
-    `sim_config.validators` lets the sender pick the models that vote and mock
-    their LLM and web responses, so it would decide the state everyone shares.
-    `sim_call`/`gen_call` persist nothing and keep accepting it.
-    """
-    if not caller_providers_restricted():
+def _reject_caller_sim_config_on_shared_deployment(sim_config: dict | None) -> None:
+    """Persisted transactions on a shared deployment run on its own validators
+    and clock; see `sim_config_policy`."""
+    if not isinstance(sim_config, dict):
         return
-    if isinstance(sim_config, dict) and sim_config.get("validators"):
+    key = disallowed_sim_config_key(sim_config)
+    if key is not None:
         raise JSONRPCError(
             code=-32602,
             message=(
-                "sim_config.validators is not allowed in transactions on a hosted "
+                f"sim_config.{key[:64]} is not allowed in transactions on a hosted "
                 "Studio; use sim_call or a local Studio"
             ),
             data={},
@@ -3204,7 +3202,7 @@ def _send_raw_transaction_impl(
     api_key_id: int | None = None,
 ) -> str:
     """Persist a raw transaction using a request-scoped session."""
-    _reject_caller_validators_on_shared_deployment(sim_config)
+    _reject_caller_sim_config_on_shared_deployment(sim_config)
     _validate_genvm_executor_selector(sim_config)
     _validate_sim_config_validators(sim_config)
 
