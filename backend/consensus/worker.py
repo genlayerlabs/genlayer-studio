@@ -14,6 +14,7 @@ from backend.database_handler.models import Transactions, TransactionStatus
 from backend.database_handler.transactions_processor import TransactionsProcessor
 from backend.database_handler.accounts_manager import AccountsManager
 from backend.database_handler.errors import ContractNotFoundError
+from backend.domain.sim_config_policy import executable_sim_config
 from backend.domain.types import Transaction
 from backend.node.genvm.error_codes import GenVMInternalError
 from backend.node.types import ExecutionResultStatus
@@ -1582,9 +1583,10 @@ class ConsensusWorker:
 
                 # Get or create validators snapshot based on sim_config
                 virtual_validators = []
-                if transaction.sim_config and transaction.sim_config.validators:
+                sim_config = executable_sim_config(transaction.sim_config)
+                if sim_config and sim_config.validators:
                     # Handle virtual validators for simulation
-                    for validator in transaction.sim_config.validators:
+                    for validator in sim_config.validators:
                         from backend.node.create_nodes.providers import (
                             provider_for_sim_validator,
                         )
