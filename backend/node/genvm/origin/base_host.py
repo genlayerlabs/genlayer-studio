@@ -812,10 +812,12 @@ class ManagerClient:
         *,
         connect_timeout: float | None = None,
         max_msg_size: int = 64 * 1024 * 1024,
+        headers: collections.abc.Mapping[str, str] | None = None,
     ):
         self.manager_uri = manager_uri
         self.connect_timeout = connect_timeout
         self.max_msg_size = max_msg_size
+        self.headers = headers
         self.boot_id: int | None = None
         self._session: aiohttp.ClientSession | None = None
         self._ws: aiohttp.ClientWebSocketResponse | None = None
@@ -1053,6 +1055,7 @@ class ManagerClient:
             self._ws = await self._session.ws_connect(
                 ws_url,
                 max_msg_size=self.max_msg_size,
+                headers=self.headers,
             )
             frame = await self._read_frame()
         except BaseException:
@@ -1507,6 +1510,7 @@ async def run_genvm(
                     "GET",
                     f"{manager_uri}/vm-error/describe",
                     params={"error": consumed.result_data},
+                    headers=manager_client.headers,
                     timeout=_http_timeout(ctx),
                 ) as resp:
                     if resp.status == 200:
