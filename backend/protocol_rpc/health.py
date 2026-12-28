@@ -12,6 +12,7 @@ import aiohttp
 from fastapi import APIRouter, FastAPI, Depends
 from fastapi.responses import JSONResponse
 from backend.database_handler.session_factory import get_database_manager
+from backend.node.genvm import manager_auth
 from backend.protocol_rpc.fastapi_rpc_router import FastAPIRPCRouter
 from backend.protocol_rpc.dependencies import get_rpc_router_optional
 
@@ -1628,6 +1629,7 @@ async def _check_genvm_health() -> tuple[bool, Optional[str], Dict[str, Any]]:
         async with aiohttp.request(
             "GET",
             status_url,
+            headers=manager_auth.headers(),
             timeout=aiohttp.ClientTimeout(total=timeout_s),
         ) as resp:
             if resp.status != 200:

@@ -10,6 +10,7 @@ import sys
 # Add the app directory to the path
 sys.path.insert(0, "/app")
 
+from backend.node.genvm import manager_auth
 from backend.protocol_rpc.logging_config import get_uvicorn_log_config
 
 
@@ -19,6 +20,9 @@ def main():
     port = int(os.getenv("RPCPORT", "4000"))
     workers = int(os.getenv("WEB_CONCURRENCY", "1"))
     log_level = os.getenv("LOG_LEVEL", "info").lower()
+
+    # Before the fork: workers share one GenVM manager port, so also its token
+    manager_auth.ensure_token()
 
     uvicorn.run(
         "asgi:application",
