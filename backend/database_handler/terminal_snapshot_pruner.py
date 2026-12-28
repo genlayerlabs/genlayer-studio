@@ -777,6 +777,11 @@ class TerminalSnapshotPruner:
     def _cutoff(self) -> datetime:
         return datetime.now(timezone.utc) - timedelta(hours=self.config.retention_hours)
 
+    # Candidates are taken newest-first. Snapshots of contracts whose state
+    # grows get bigger with every transaction, so the newest eligible rows
+    # free the most space; oldest-first let a backlog of large recent
+    # snapshots fill studio-dev's disk while the pruner cleared months-old,
+    # small ones. DESC still walks the (created_at, hash) candidate index.
     def _fetch_candidates(self, session: Session) -> list[SnapshotCandidate]:
         rows = (
             session.execute(
@@ -792,7 +797,7 @@ class TerminalSnapshotPruner:
                     WHERE contract_snapshot IS NOT NULL
                       AND status IN ('FINALIZED', 'CANCELED')
                       AND created_at < :cutoff
-                    ORDER BY created_at ASC, hash ASC
+                    ORDER BY created_at DESC, hash DESC
                     LIMIT :batch_size
                     FOR UPDATE SKIP LOCKED
                     """
@@ -818,12 +823,15 @@ class TerminalSnapshotPruner:
         ]
 
     def _fetch_archive_candidates(self, session: Session) -> list[SnapshotCandidate]:
-        candidate_scan_limit = self.config.batch_size * 5
+        # Rows already archived stay in Postgres until the prune phase clears
+        # them, so they must be skipped inside the locked scan. Filtering them
+        # after a bounded scan let a window full of archived rows return zero
+        # candidates, which the CLI reads as "backlog exhausted".
         rows = (
             session.execute(
                 text(
                     """
-                    WITH candidate_rows AS MATERIALIZED (
+                    WITH selected_rows AS MATERIALIZED (
                         SELECT
                             hash,
                             status::text AS status,
@@ -832,24 +840,15 @@ class TerminalSnapshotPruner:
                         WHERE contract_snapshot IS NOT NULL
                           AND status IN ('FINALIZED', 'CANCELED')
                           AND created_at < :cutoff
-                        ORDER BY created_at ASC, hash ASC
-                        LIMIT :candidate_scan_limit
-                        FOR UPDATE SKIP LOCKED
-                    ),
-                    selected_rows AS MATERIALIZED (
-                        SELECT
-                            hash,
-                            status,
-                            created_at
-                        FROM candidate_rows
-                        WHERE NOT EXISTS (
+                          AND NOT EXISTS (
                               SELECT 1
                               FROM transaction_snapshot_archives archives
-                              WHERE archives.tx_hash = candidate_rows.hash
+                              WHERE archives.tx_hash = transactions.hash
                                 AND archives.archive_status IN ('archived', 'pruned')
                           )
-                        ORDER BY created_at ASC, hash ASC
+                        ORDER BY created_at DESC, hash DESC
                         LIMIT :batch_size
+                        FOR UPDATE OF transactions SKIP LOCKED
                     )
                     SELECT
                         selected_rows.hash,
@@ -859,13 +858,12 @@ class TerminalSnapshotPruner:
                         transactions.contract_snapshot::text AS snapshot_json
                     FROM selected_rows
                     JOIN transactions ON transactions.hash = selected_rows.hash
-                    ORDER BY selected_rows.created_at ASC, selected_rows.hash ASC
+                    ORDER BY selected_rows.created_at DESC, selected_rows.hash DESC
                     """
                 ),
                 {
                     "cutoff": self._cutoff(),
                     "batch_size": self.config.batch_size,
-                    "candidate_scan_limit": candidate_scan_limit,
                 },
             )
             .mappings()
