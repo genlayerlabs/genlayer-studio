@@ -2679,6 +2679,26 @@ def _validate_sim_config_validators(sim_config: dict | None) -> None:
             raise JSONRPCError(code=-32602, message=str(e), data={}) from e
 
 
+def _reject_caller_validators_on_shared_deployment(sim_config: dict | None) -> None:
+    """Persisted transactions on a shared deployment run on its own validators.
+
+    `sim_config.validators` lets the sender pick the models that vote and mock
+    their LLM and web responses, so it would decide the state everyone shares.
+    `sim_call`/`gen_call` persist nothing and keep accepting it.
+    """
+    if not caller_providers_restricted():
+        return
+    if isinstance(sim_config, dict) and sim_config.get("validators"):
+        raise JSONRPCError(
+            code=-32602,
+            message=(
+                "sim_config.validators is not allowed in transactions on a hosted "
+                "Studio; use sim_call or a local Studio"
+            ),
+            data={},
+        )
+
+
 def _reject_genvm_executor_selector_unless_deploy(
     sim_config: dict | None, *, is_deploy: bool
 ) -> None:
@@ -3184,6 +3204,7 @@ def _send_raw_transaction_impl(
     api_key_id: int | None = None,
 ) -> str:
     """Persist a raw transaction using a request-scoped session."""
+    _reject_caller_validators_on_shared_deployment(sim_config)
     _validate_genvm_executor_selector(sim_config)
     _validate_sim_config_validators(sim_config)
 

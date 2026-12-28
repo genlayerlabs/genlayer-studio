@@ -11,7 +11,7 @@ from backend.node.create_nodes.providers import (
     validate_hosted_binding,
 )
 from backend.protocol_rpc import endpoints
-from backend.protocol_rpc.exceptions import InvalidParams
+from backend.protocol_rpc.exceptions import InvalidParams, JSONRPCError
 from backend.validators import Manager, NoActiveValidator
 
 
@@ -189,3 +189,103 @@ async def test_hosted_simulation_keeps_fallbacks_inside_the_selection(hosted):
         assert links == {"0xa": "node-0xb", "0xb": "node-0xa"}
     async with manager.snapshot() as active:
         assert active.nodes[0].genvm_host_data["fallback_llm_id"] == "node-0xb"
+
+
+_MOCK = {"mock_response": {"response": {"hi": "{}"}}}
+
+
+def _sim_config(**plugin_config) -> dict:
+    return {
+        "validators": [
+            {
+                "stake": 1,
+                "provider": "openai",
+                "model": "gpt-4o",
+                "config": {},
+                "plugin": "openai-compatible",
+                "plugin_config": plugin_config,
+            }
+        ]
+    }
+
+
+def _send(sim_config, parser):
+    return endpoints.send_raw_transaction(
+        Mock(), Mock(), parser, Mock(), "0xdead", sim_config
+    )
+
+
+class _Admitted(Exception):
+    pass
+
+
+@pytest.fixture
+def parser():
+    return Mock(decode_signed_transaction=Mock(side_effect=_Admitted))
+
+
+@pytest.mark.parametrize("env", ["VITE_IS_HOSTED", "ADMIN_API_KEY"])
+@pytest.mark.parametrize(
+    "sim_config",
+    [
+        _sim_config(**_MOCK),
+        _sim_config(mock_web_response={"nondet_web_render": {"https://x": {}}}),
+        _sim_config(),
+        {"validators": [{"provider": "openai", "model": "gpt-4o"}]},
+        {**_sim_config(), "genvm_datetime": "2026-01-01T00:00:00Z"},
+    ],
+)
+def test_hosted_transactions_reject_caller_validators(
+    monkeypatch, parser, env, sim_config
+):
+    monkeypatch.delenv("VITE_IS_HOSTED", raising=False)
+    monkeypatch.delenv("ADMIN_API_KEY", raising=False)
+    monkeypatch.setenv(env, "true")
+    with pytest.raises(JSONRPCError, match="not allowed in transactions") as exc:
+        _send(sim_config, parser)
+    assert exc.value.code == -32602
+    parser.decode_signed_transaction.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "sim_config",
+    [None, {}, {"validators": []}, {"genvm_datetime": "2026-01-01T00:00:00Z"}],
+)
+def test_hosted_transactions_without_caller_validators_proceed(
+    hosted, parser, sim_config
+):
+    with pytest.raises(_Admitted):
+        _send(sim_config, parser)
+
+
+def test_local_transactions_accept_mocked_validators(monkeypatch, parser):
+    monkeypatch.delenv("VITE_IS_HOSTED", raising=False)
+    monkeypatch.delenv("ADMIN_API_KEY", raising=False)
+    plugin_config = {**_provider().plugin_config, **_MOCK}
+    with pytest.raises(_Admitted):
+        _send(_sim_config(**plugin_config), parser)
+
+
+@pytest.mark.asyncio
+async def test_hosted_simulations_accept_mocked_validators(hosted, monkeypatch):
+    manager, _ = await _manager("0xa")
+    seen = {}
+
+    async def run(*args, **kwargs):
+        seen["called"] = True
+        raise _Admitted
+
+    monkeypatch.setattr(endpoints, "_gen_call_with_validator", run)
+    accounts = Mock()
+    accounts.create_new_account.return_value = Mock(address="0xb", key="0x1")
+    with pytest.raises(_Admitted):
+        await endpoints._execute_call_with_snapshot(
+            Mock(),
+            accounts,
+            Mock(),
+            Mock(),
+            manager,
+            Mock(),
+            {"sim_config": _sim_config(**_MOCK)},
+        )
+    assert seen["called"]
