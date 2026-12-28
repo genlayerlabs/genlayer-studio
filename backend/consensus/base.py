@@ -34,6 +34,7 @@ from backend.database_handler.transactions_processor import (
 from backend.database_handler.models import Transactions
 from backend.database_handler.accounts_manager import AccountsManager
 from backend.database_handler.types import ConsensusData
+from backend.domain.sim_config_policy import executable_sim_config
 from backend.domain.types import (
     Transaction,
     TransactionType,
@@ -5193,11 +5194,8 @@ def _child_sim_config(
     context: TransactionContext, insert_transaction_data: list
 ) -> dict | None:
     """Cascade the parent's sim_config; pin v0.2-only child deployments."""
-    sim_config = (
-        context.transaction.sim_config.to_dict()
-        if context.transaction.sim_config
-        else None
-    )
+    parent_sim_config = executable_sim_config(context.transaction.sim_config)
+    sim_config = parent_sim_config.to_dict() if parent_sim_config else None
     if sim_config and sim_config.pop("genvm_executor_selector_inferred", False):
         # An inferred pin described the parent's code only; recompute below.
         sim_config["genvm_executor_selector"] = None
