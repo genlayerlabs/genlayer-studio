@@ -2,6 +2,10 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## Infrastructure changes
+
+Never change infrastructure from the CLI (aws, kubectl, argocd, gcloud, terraform apply, etc.). Everything is IaC: Terraform in `devexp-tf-infra` (applied by Atlantis on the PR) and workloads in `devexp-argocd-apps` (synced by ArgoCD). Use the CLI only for read-only inspection; for any change, open a PR in the right repo. If something can't wait, stop and ask a human.
+
 ## Commands
 
 ### Frontend Development

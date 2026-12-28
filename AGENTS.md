@@ -1,5 +1,9 @@
 # Repository Guidelines
 
+## Infrastructure changes
+
+Never change infrastructure from the CLI (aws, kubectl, argocd, gcloud, terraform apply, etc.). Everything is IaC: Terraform in `devexp-tf-infra` (applied by Atlantis on the PR) and workloads in `devexp-argocd-apps` (synced by ArgoCD). Use the CLI only for read-only inspection; for any change, open a PR in the right repo. If something can't wait, stop and ask a human.
+
 ## Project Structure & Module Organization
 - `backend/`: Python services for consensus, rollup, and RPC endpoints; FastAPI bootstraps in `asgi.py` and `uvicorn_config.py`.
 - `frontend/`: Vite + Vue 3 client with TypeScript sources in `src/`, assets in `public/`, and Vitest specs under `test/`.
