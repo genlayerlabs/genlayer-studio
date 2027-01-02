@@ -1,7 +1,11 @@
 """Unit tests for consensus voting logic (majority + IDLE)."""
 
 from backend.consensus.utils import determine_consensus_from_votes
-from backend.consensus.types import ConsensusResult
+from backend.consensus.types import (
+    ConsensusResult,
+    consensus_result_type_code,
+    consensus_result_type_name,
+)
 from backend.node.types import Vote
 
 # --- Majority logic (>50% required) ---
@@ -89,3 +93,20 @@ def test_deterministic_violation_majority():
     assert (
         determine_consensus_from_votes(votes) == ConsensusResult.DETERMINISTIC_VIOLATION
     )
+
+
+def test_consensus_result_type_code_and_name_match_v06():
+    expected = {
+        ConsensusResult.IDLE: (0, "IDLE"),
+        ConsensusResult.AGREE: (1, "MAJORITY_AGREE"),
+        ConsensusResult.MAJORITY_AGREE: (1, "MAJORITY_AGREE"),
+        ConsensusResult.DISAGREE: (2, "MAJORITY_DISAGREE"),
+        ConsensusResult.MAJORITY_DISAGREE: (2, "MAJORITY_DISAGREE"),
+        ConsensusResult.TIMEOUT: (3, "MAJORITY_TIMEOUT"),
+        ConsensusResult.DETERMINISTIC_VIOLATION: (4, "DETERMINISTIC_VIOLATION"),
+        ConsensusResult.NO_MAJORITY: (5, "NO_MAJORITY"),
+    }
+    assert set(expected) == set(ConsensusResult)
+    for result, (code, name) in expected.items():
+        assert consensus_result_type_code(result) == code
+        assert consensus_result_type_name(result) == name
