@@ -13808,19 +13808,23 @@ def test_transaction_payload_maps_execution_timeout_to_vote_type_timeout():
 
 
 @pytest.mark.parametrize(
-    ("result", "code"),
+    ("result", "code", "name"),
     [
-        ("MAJORITY_AGREE", 1),
-        ("MAJORITY_DISAGREE", 2),
-        ("TIMEOUT", 3),
-        ("DETERMINISTIC_VIOLATION", 4),
-        ("NO_MAJORITY", 5),
+        ("IDLE", 0, "IDLE"),
+        ("AGREE", 1, "MAJORITY_AGREE"),
+        ("MAJORITY_AGREE", 1, "MAJORITY_AGREE"),
+        ("DISAGREE", 2, "MAJORITY_DISAGREE"),
+        ("MAJORITY_DISAGREE", 2, "MAJORITY_DISAGREE"),
+        ("TIMEOUT", 3, "MAJORITY_TIMEOUT"),
+        ("DETERMINISTIC_VIOLATION", 4, "DETERMINISTIC_VIOLATION"),
+        ("NO_MAJORITY", 5, "NO_MAJORITY"),
     ],
 )
-def test_transaction_round_result_uses_consensus_v06_result_type(result, code):
+def test_transaction_round_result_uses_consensus_v06_result_type(result, code, name):
     from backend.consensus.types import ConsensusResult
 
     assert TransactionsProcessor._result_type_code(ConsensusResult(result)) == code
+    assert TransactionsProcessor._result_type_name(ConsensusResult(result)) == name
 
 
 def test_transaction_round_payload_uses_raw_round_index_and_ignores_rotation_events():
@@ -14055,11 +14059,11 @@ def test_studio_votes_map_to_consensus_v06_vote_type(vote, execution_result, cod
 
 
 @pytest.mark.parametrize(
-    ("votes", "code"),
+    ("votes", "code", "name"),
     [
-        ({"a": "agree", "b": "agree", "c": "disagree"}, 1),
-        ({"a": "disagree", "b": "disagree", "c": "agree"}, 2),
-        ({"a": "timeout", "b": "idle", "c": "agree"}, 3),
+        ({"a": "agree", "b": "agree", "c": "disagree"}, 1, "MAJORITY_AGREE"),
+        ({"a": "disagree", "b": "disagree", "c": "agree"}, 2, "MAJORITY_DISAGREE"),
+        ({"a": "timeout", "b": "idle", "c": "agree"}, 3, "MAJORITY_TIMEOUT"),
         (
             {
                 "a": "deterministic_violation",
@@ -14067,11 +14071,12 @@ def test_studio_votes_map_to_consensus_v06_vote_type(vote, execution_result, cod
                 "c": "agree",
             },
             4,
+            "DETERMINISTIC_VIOLATION",
         ),
-        ({"a": "agree", "b": "disagree"}, 5),
+        ({"a": "agree", "b": "disagree"}, 5, "NO_MAJORITY"),
     ],
 )
-def test_transaction_top_level_result_uses_consensus_v06_result_type(votes, code):
+def test_transaction_top_level_result_uses_consensus_v06_result_type(votes, code, name):
     processor = TransactionsProcessor.__new__(TransactionsProcessor)
     transaction = {
         "type": TransactionType.RUN_CONTRACT,
@@ -14080,7 +14085,9 @@ def test_transaction_top_level_result_uses_consensus_v06_result_type(votes, code
         "consensus_data": {"votes": votes},
     }
 
-    assert processor._process_result(transaction)["result"] == code
+    processed = processor._process_result(transaction)
+    assert processed["result"] == code
+    assert processed["result_name"] == name
 
 
 @pytest.mark.parametrize(
@@ -14116,7 +14123,9 @@ def test_timeout_history_sets_top_level_and_round_result_without_validator_votes
         "execution_mode": "NORMAL",
     }
 
-    assert processor._process_result(dict(transaction))["result"] == 3
+    processed = processor._process_result(dict(transaction))
+    assert processed["result"] == 3
+    assert processed["result_name"] == "MAJORITY_TIMEOUT"
     assert processor._process_round_data(dict(transaction))["last_round"]["result"] == 3
 
 

@@ -22,6 +22,7 @@ from backend.consensus.types import (
     ConsensusResult,
     ConsensusRound,
     consensus_result_type_code,
+    consensus_result_type_name,
     consensus_vote_type_code,
 )
 from backend.consensus.history import (
@@ -326,6 +327,12 @@ class TransactionsProcessor:
         """Map Studio's decision enum to v0.6 ITransactions.ResultType."""
 
         return consensus_result_type_code(result)
+
+    @staticmethod
+    def _result_type_name(result: ConsensusResult) -> str:
+        """Map Studio's decision enum to the canonical v0.6 result name."""
+
+        return consensus_result_type_name(result)
 
     @staticmethod
     def _rpc_raw_round(
@@ -1112,7 +1119,7 @@ class TransactionsProcessor:
         if self._is_timeout_outcome(self._last_history_outcome(transaction_data)):
             consensus_result = ConsensusResult.TIMEOUT
             transaction_data["result"] = self._result_type_code(consensus_result)
-            transaction_data["result_name"] = consensus_result.value
+            transaction_data["result_name"] = self._result_type_name(consensus_result)
             return transaction_data
 
         # Handle upgrade transactions specially - they bypass consensus
@@ -1127,7 +1134,7 @@ class TransactionsProcessor:
             else:
                 consensus_result = ConsensusResult.MAJORITY_DISAGREE
             transaction_data["result"] = self._result_type_code(consensus_result)
-            transaction_data["result_name"] = consensus_result.value
+            transaction_data["result_name"] = self._result_type_name(consensus_result)
             return transaction_data
 
         # Handle LEADER_ONLY mode specially - no validators, so no votes to count
@@ -1140,7 +1147,7 @@ class TransactionsProcessor:
         ]:
             consensus_result = ConsensusResult.MAJORITY_AGREE
             transaction_data["result"] = self._result_type_code(consensus_result)
-            transaction_data["result_name"] = consensus_result.value
+            transaction_data["result_name"] = self._result_type_name(consensus_result)
             return transaction_data
 
         if (transaction_data["consensus_data"] is not None) and (
@@ -1151,7 +1158,7 @@ class TransactionsProcessor:
             votes_temp = []
         consensus_result = determine_consensus_from_votes(votes_temp)
         transaction_data["result"] = self._result_type_code(consensus_result)
-        transaction_data["result_name"] = consensus_result.value
+        transaction_data["result_name"] = self._result_type_name(consensus_result)
         return transaction_data
 
     def get_transaction_by_hash(

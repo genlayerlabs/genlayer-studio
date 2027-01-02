@@ -49,6 +49,21 @@ def consensus_result_type_code(result: ConsensusResult) -> int:
     }[result]
 
 
+def consensus_result_type_name(result: ConsensusResult) -> str:
+    """Return the canonical v0.6 ITransactions.ResultType name."""
+
+    return {
+        ConsensusResult.IDLE: "IDLE",
+        ConsensusResult.AGREE: "MAJORITY_AGREE",
+        ConsensusResult.MAJORITY_AGREE: "MAJORITY_AGREE",
+        ConsensusResult.DISAGREE: "MAJORITY_DISAGREE",
+        ConsensusResult.MAJORITY_DISAGREE: "MAJORITY_DISAGREE",
+        ConsensusResult.TIMEOUT: "MAJORITY_TIMEOUT",
+        ConsensusResult.DETERMINISTIC_VIOLATION: "DETERMINISTIC_VIOLATION",
+        ConsensusResult.NO_MAJORITY: "NO_MAJORITY",
+    }[result]
+
+
 def consensus_vote_type_code(
     vote: Vote | str,
     execution_result: ExecutionResultStatus | str | None = None,
